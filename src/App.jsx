@@ -746,6 +746,12 @@ export default function App() {
   const [rooms, setRooms] = useState(() => CueClubStore.getRooms());
   const [activeCode, setActiveCode] = useState(() => CueClubStore.getActiveMatchCode());
   const [matchHistory, setMatchHistory] = useState([]);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, []);
 
   // Settings (Haptics & Keep Screen Awake)
   const [settings, setSettings] = useState(() => CueClubStore.getSettings());
@@ -3078,13 +3084,23 @@ export default function App() {
   /* -------------------- COMPUTED SNOOKER / POOL VALUES -------------------- */
 
   const pointsRemainingOnTable = activeMatch ? activeMatch.redsRemaining * 8 + 27 : 147;
-  const recentRooms = useMemo(
-    () =>
-      Object.values(rooms)
-        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .slice(0, 4),
-    [rooms]
-  );
+  const recentRooms = useMemo(() => {
+    const THREE_MINUTES_MS = 3 * 60 * 1000;
+    const toMillis = (val) => {
+      if (!val) return 0;
+      const ms = typeof val.toMillis === 'function' ? val.toMillis() : Number(val);
+      return Number.isFinite(ms) ? ms : 0;
+    };
+    const getLastActivityMs = (room) =>
+      Math.max(toMillis(room?.updatedAt), toMillis(room?.endedAt), toMillis(room?.createdAt));
+
+    return Object.values(rooms)
+      .map((room) => ({ room, ts: getLastActivityMs(room) }))
+      .filter(({ ts }) => ts > 0 && nowMs - ts < THREE_MINUTES_MS)
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, 4)
+      .map(({ room }) => room);
+  }, [rooms, nowMs]);
 
   const matchRaceWinner = useMemo(() => {
     if (!activeMatch || activeMatch.gameType !== 'eightball') return null;
