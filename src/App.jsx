@@ -756,6 +756,7 @@ export default function App() {
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [profileSection, setProfileSection] = useState('edit'); // 'edit' | 'stats' | 'history' | 'settings'
   const [statsScope, setStatsScope] = useState('season'); // 'season' | 'career'
+  const [historyFilter, setHistoryFilter] = useState('all'); // 'all' | 'snooker' | 'eightball'
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editBio, setEditBio] = useState('');
   const [editPreferredMode, setEditPreferredMode] = useState('both');
@@ -5615,11 +5616,13 @@ export default function App() {
       </nav>
 
       {/* ======================== MODAL: PROFILE, STATS & SETTINGS ======================== */}
-      {showProfileModal && currentUser && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-sm">
-          <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl border border-club-border bg-club-surface shadow-2xl flex flex-col max-h-[92vh] overflow-hidden min-w-0">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between gap-3 border-b border-club-border bg-[#0b1120]/70 px-4 sm:px-5 py-3.5 shrink-0">
+      {showProfileModal && currentUser && (() => {
+        const userClanTag = myClan?.tag || playerClanMap[currentUser.id]?.clanTag || currentUser.clanTag || null;
+        return (
+        <div className="fixed inset-0 z-50 sm:flex sm:items-center sm:justify-center sm:bg-black/80 sm:p-4 sm:backdrop-blur-sm">
+          <div className="fixed inset-0 h-[100dvh] w-full rounded-none flex flex-col bg-[#0b1120] sm:static sm:inset-auto sm:h-auto sm:max-h-[88vh] sm:max-w-lg sm:rounded-2xl sm:border sm:border-club-border sm:bg-club-surface sm:shadow-2xl overflow-hidden min-w-0">
+            {/* Pinned Header */}
+            <div className="flex items-center justify-between gap-3 border-b border-club-border bg-[#0b1120]/95 sm:bg-[#0b1120]/70 px-4 sm:px-5 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 sm:py-3.5 shrink-0">
               <div className="flex items-center gap-3 min-w-0">
                 <PlayerAvatar
                   name={currentUser.name}
@@ -5628,11 +5631,18 @@ export default function App() {
                   size="md"
                 />
                 <div className="min-w-0">
-                  <div className="truncate font-display text-xl font-bold text-white leading-tight">
-                    {currentUser.name}
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="truncate font-display text-xl font-bold text-white leading-tight">
+                      {currentUser.name}
+                    </span>
+                    {userClanTag && (
+                      <span className="shrink-0 rounded border border-gold/45 bg-gold/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold leading-none">
+                        [{userClanTag}]
+                      </span>
+                    )}
                   </div>
                   <div className="truncate text-[11px] font-medium text-emerald-400">
-                    {currentUser.bio || (firebaseUser?.email ? firebaseUser.email : 'Verified Member')}
+                    {firebaseUser?.email || currentUser.email || 'Verified Member'}
                   </div>
                 </div>
               </div>
@@ -5640,14 +5650,14 @@ export default function App() {
                 type="button"
                 onClick={() => setShowProfileModal(false)}
                 aria-label="Close profile modal"
-                className="shrink-0 rounded-lg border border-club-border p-2 text-slate-400 hover:text-white hover:border-slate-500 transition-colors"
+                className="shrink-0 rounded-lg border border-club-border bg-club-surface sm:bg-transparent p-2 text-slate-300 hover:text-white hover:border-slate-500 transition-colors"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {/* Section Tabs (fits cleanly at 360px) */}
-            <div className="grid grid-cols-4 gap-1 border-b border-club-border bg-[#0b1120]/50 p-1.5 shrink-0">
+            {/* Pinned 4-Tab Bar (fits cleanly at 360px) */}
+            <div className="grid grid-cols-4 gap-1 border-b border-club-border bg-[#0b1120] sm:bg-[#0b1120]/50 p-1.5 shrink-0">
               {[
                 { id: 'edit', label: 'Edit', icon: User },
                 { id: 'stats', label: 'Stats', icon: Trophy },
@@ -5674,8 +5684,8 @@ export default function App() {
               })}
             </div>
 
-            {/* Scrollable Body */}
-            <div className="overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4 flex-1 min-w-0">
+            {/* Scrollable Tab Content Area */}
+            <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 pt-4 pb-8 sm:p-5 space-y-4 min-w-0">
               {/* -------- EDIT PROFILE -------- */}
               {profileSection === 'edit' && (
                 <form onSubmit={handleSaveProfile} className="space-y-4">
@@ -5693,7 +5703,7 @@ export default function App() {
                           Profile Photo
                         </div>
                         <p className="text-[11px] text-slate-400 leading-snug">
-                          Square 160×160 JPEG compressed on-device. Zero extra storage setup.
+                          JPG, PNG or WebP • Auto-cropped to a square avatar.
                         </p>
                       </div>
                     </div>
@@ -5745,7 +5755,7 @@ export default function App() {
                       value={editDisplayName}
                       onChange={(e) => setEditDisplayName(e.target.value)}
                       placeholder="Your club display name"
-                      className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                      className="w-full min-w-0 rounded-xl border border-club-border bg-club-surface sm:bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
                     />
                   </div>
 
@@ -5765,7 +5775,7 @@ export default function App() {
                       value={editBio}
                       onChange={(e) => setEditBio(e.target.value)}
                       placeholder='e.g. "8-Ball Specialist" or "Century Hunter"'
-                      className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                      className="w-full min-w-0 rounded-xl border border-club-border bg-club-surface sm:bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
                     />
                   </div>
 
@@ -5809,8 +5819,9 @@ export default function App() {
               {/* -------- READ-ONLY STATS -------- */}
               {profileSection === 'stats' && (() => {
                 const stats = statsScope === 'career' ? userCareerStats : userSeasonStats;
+                const losses = Math.max(0, stats.matches - stats.wins);
                 return (
-                  <div className="space-y-4">
+                  <div className="space-y-3.5">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div>
                         <div className="text-xs font-bold uppercase tracking-wider text-gold">
@@ -5820,7 +5831,7 @@ export default function App() {
                           Points (+{MATCH_WIN_POINTS}) are awarded only on official match wins.
                         </p>
                       </div>
-                      <div className="inline-flex rounded-lg border border-club-border bg-[#0b1120] p-0.5">
+                      <div className="inline-flex rounded-lg border border-club-border bg-club-surface sm:bg-[#0b1120] p-0.5">
                         {[
                           { id: 'season', label: 'Season' },
                           { id: 'career', label: 'Career' },
@@ -5841,7 +5852,8 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                    {/* Row 1: Points & Matches */}
+                    <div className="grid grid-cols-2 gap-2.5">
                       <div className="rounded-xl border border-gold/40 bg-gold/10 p-3 text-center">
                         <div className="text-[10px] font-bold uppercase text-gold">Points</div>
                         <div className="mt-1 font-display text-2xl font-extrabold text-white tabular-nums">
@@ -5854,10 +5866,20 @@ export default function App() {
                           {stats.matches}
                         </div>
                       </div>
+                    </div>
+
+                    {/* Row 2: Wins, Losses & Win % */}
+                    <div className="grid grid-cols-3 gap-2.5">
                       <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-center">
                         <div className="text-[10px] font-bold uppercase text-emerald-300">Wins</div>
                         <div className="mt-1 font-display text-2xl font-extrabold text-emerald-300 tabular-nums">
                           {stats.wins}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-rose-300">Losses</div>
+                        <div className="mt-1 font-display text-2xl font-extrabold text-rose-300 tabular-nums">
+                          {losses}
                         </div>
                       </div>
                       <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
@@ -5868,6 +5890,7 @@ export default function App() {
                       </div>
                     </div>
 
+                    {/* Row 3: Balls Potted, High Break & Strikes */}
                     <div className="grid grid-cols-3 gap-2.5">
                       <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
                         <div className="text-[10px] font-bold uppercase text-slate-400">Balls Potted</div>
@@ -5898,7 +5921,7 @@ export default function App() {
                     </div>
 
                     {statsScope === 'season' && (
-                      <div className="rounded-xl border border-club-border bg-[#0b1120]/70 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                      <div className="rounded-xl border border-club-border bg-club-surface sm:bg-[#0b1120]/70 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
                         <span className="text-slate-400">Active Season</span>
                         <span className="font-mono font-bold text-emerald-300">
                           {currentSeason.label} ({currentSeason.daysLeft}d left)
@@ -5910,26 +5933,58 @@ export default function App() {
               })()}
 
               {/* -------- READ-ONLY PLAY HISTORY TIMELINE -------- */}
-              {profileSection === 'history' && (
+              {profileSection === 'history' && (() => {
+                const filteredHistory = matchHistory
+                  .filter((m) => historyFilter === 'all' || m.gameType === historyFilter)
+                  .slice(0, 20);
+                return (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-bold uppercase tracking-wider text-gold">
-                      Play History (Last 20 Matches)
+                      Play History (Last 20)
                     </div>
                     <span className="font-mono text-[10px] text-slate-400">Immutable Record</span>
                   </div>
 
-                  {matchHistory.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-club-border bg-[#0b1120]/50 p-6 text-center space-y-2">
+                  {/* Mode Filter Pills */}
+                  <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-club-border bg-club-surface sm:bg-[#0b1120] p-1">
+                    {[
+                      { id: 'all', label: 'All' },
+                      { id: 'snooker', label: 'Snooker' },
+                      { id: 'eightball', label: '8-Ball' },
+                    ].map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setHistoryFilter(f.id)}
+                        className={`rounded-lg py-1.5 text-xs font-bold transition-colors ${
+                          historyFilter === f.id
+                            ? 'bg-gold text-slate-950 shadow-sm'
+                            : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredHistory.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-club-border bg-club-surface/50 sm:bg-[#0b1120]/50 p-6 text-center space-y-2">
                       <History className="mx-auto h-8 w-8 text-slate-600" />
-                      <div className="text-sm font-bold text-white">No Completed Matches Yet</div>
+                      <div className="text-sm font-bold text-white">
+                        {historyFilter === 'all'
+                          ? 'No Completed Matches Yet'
+                          : `No ${historyFilter === 'snooker' ? 'Snooker' : '8-Ball'} Matches Yet`}
+                      </div>
                       <p className="text-xs text-slate-400 leading-snug">
-                        Tap <strong className="text-slate-200">Finish Match</strong> at the end of a game to record the result and earn +{MATCH_WIN_POINTS} rank pts for winning.
+                        {historyFilter === 'all'
+                          ? <>Tap <strong className="text-slate-200">Finish Match</strong> at the end of a game to record the result and earn +{MATCH_WIN_POINTS} rank pts for winning.</>
+                          : 'Switch to All or finish a match in this mode to see it listed here.'}
                       </p>
                     </div>
                   ) : (
                     <div className="space-y-2.5">
-                      {matchHistory.slice(0, 20).map((m) => {
+                      {filteredHistory.map((m) => {
                         const inA = (m.participants?.A || []).some((p) => p.id === currentUser.id);
                         const myTeam = inA ? 'A' : 'B';
                         const oppTeam = inA ? 'B' : 'A';
@@ -6002,7 +6057,8 @@ export default function App() {
                     </div>
                   )}
                 </div>
-              )}
+                );
+              })()}
 
               {/* -------- SETTINGS & ACCOUNT CONTROLS -------- */}
               {profileSection === 'settings' && (
@@ -6079,7 +6135,7 @@ export default function App() {
                   </div>
 
                   {/* Linked Email Badge */}
-                  <div className="rounded-xl border border-club-border bg-[#0b1120]/80 p-3.5 space-y-1">
+                  <div className="rounded-xl border border-club-border bg-club-surface sm:bg-[#0b1120]/80 p-3.5 space-y-1">
                     <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       Linked Account
                     </div>
@@ -6107,7 +6163,8 @@ export default function App() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ======================== MODAL: LOBBY SLOT PICKER ======================== */}
       {editingSlot && activeMatch && (
