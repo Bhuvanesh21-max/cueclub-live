@@ -3,13 +3,18 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   Calendar,
+  Camera,
   Check,
   ChevronRight,
   Copy,
   Crown,
+  Eye,
+  EyeOff,
   Flame,
+  History,
   Home as HomeIcon,
   LogOut,
+  Mail,
   Play,
   Plus,
   RefreshCw,
@@ -17,12 +22,14 @@ import {
   Shield,
   ShieldAlert,
   Sparkles,
+  Sun,
   Trash2,
   Trophy,
   Undo2,
   User,
   UserPlus,
   Users,
+  Vibrate,
   X,
 } from 'lucide-react';
 import {
@@ -33,9 +40,20 @@ import {
   doc,
   getDoc,
   onSnapshot,
+  query,
   setDoc,
+  where,
 } from 'firebase/firestore';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
 import { auth, db, googleProvider } from './firebase';
 
 /* ============================================================================
@@ -86,7 +104,54 @@ function generateClanCode(existingClans = {}) {
 }
 
 /* ============================================================================
- * STORAGE LAYER (localStorage adapter — synced with Firebase Firestore)
+ * CLIENT-SIDE AVATAR COMPRESSION (HTML5 Canvas 160x160 JPEG — zero Storage)
+ * ============================================================================ */
+
+function compressAvatarImage(file) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type || !file.type.startsWith('image/')) {
+      reject(new Error('Please select a valid image file (JPG, PNG, or WebP).'));
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      reject(new Error('Image is too large. Please pick an image under 10 MB.'));
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const size = 160;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Could not initialize image compressor.');
+        }
+        const side = Math.min(img.naturalWidth || img.width, img.naturalHeight || img.height);
+        const sx = ((img.naturalWidth || img.width) - side) / 2;
+        const sy = ((img.naturalHeight || img.height) - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        resolve(dataUrl);
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('Unable to load that image. Please try another file.'));
+    };
+    img.src = objectUrl;
+  });
+}
+
+/* ============================================================================
+ * STORAGE LAYER (localStorage cache — synced with Firebase Firestore)
  * ============================================================================ */
 
 const STORAGE_KEYS = {
@@ -96,7 +161,10 @@ const STORAGE_KEYS = {
   rooms: 'cueclub_live_rooms_v2',
   leaderboard: 'cueclub_live_leaderboard_v2',
   clans: 'cueclub_live_clans_v2',
+  settings: 'cueclub_live_settings_v2',
 };
+
+const MATCH_WIN_POINTS = 10;
 
 function safeRead(key, fallback) {
   try {
@@ -138,6 +206,8 @@ const CueClubStore = {
   setRooms: (rooms) => safeWrite(STORAGE_KEYS.rooms, rooms),
   getActiveMatchCode: () => safeRead(STORAGE_KEYS.activeMatch, null),
   setActiveMatchCode: (code) => safeWrite(STORAGE_KEYS.activeMatch, code),
+  getSettings: () => safeRead(STORAGE_KEYS.settings, { hapticsEnabled: true, wakeLockEnabled: false }),
+  setSettings: (settings) => safeWrite(STORAGE_KEYS.settings, settings),
 };
 
 async function syncRoomToCloud(code, matchData) {
@@ -146,6 +216,50 @@ async function syncRoomToCloud(code, matchData) {
     await setDoc(doc(db, 'rooms', code), matchData, { merge: true });
   } catch (err) {
     console.error('Failed to sync room to Firestore:', err);
+  }
+}
+
+async function syncProfileToCloud(profile) {
+  if (!profile?.id) return;
+  try {
+    const identityPayload = {
+      id: profile.id,
+      name: profile.name,
+      displayName: profile.name,
+      email: profile.email || null,
+      photoURL: profile.photoURL || null,
+      googlePhotoURL: profile.googlePhotoURL || null,
+      bio: profile.bio || '',
+      preferredMode: profile.preferredMode || 'both',
+      avatarHue: profile.avatarHue || pickHue(profile.name),
+      clanId: profile.clanId || null,
+      clanTag: profile.clanTag || null,
+      isGuest: false,
+      updatedAt: Date.now(),
+    };
+    await setDoc(doc(db, 'profiles', profile.id), identityPayload, { merge: true });
+  } catch (err) {
+    console.error('Failed to sync profile to Firestore:', err);
+  }
+}
+
+async function fetchProfileFromCloud(uid) {
+  if (!uid) return null;
+  try {
+    const snap = await getDoc(doc(db, 'profiles', uid));
+    return snap.exists() ? snap.data() : null;
+  } catch (err) {
+    console.error('Failed to fetch profile from Firestore:', err);
+    return null;
+  }
+}
+
+async function saveMatchHistoryToCloud(record) {
+  if (!record?.id) return;
+  try {
+    await setDoc(doc(db, 'matchHistory', record.id), record);
+  } catch (err) {
+    console.error('Failed to save match history to Firestore:', err);
   }
 }
 
@@ -233,7 +347,10 @@ async function fetchRoomFromCloud(code) {
   }
 }
 
+let globalHapticsEnabled = true;
+
 function triggerHaptic(pattern) {
+  if (!globalHapticsEnabled) return;
   try {
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       navigator.vibrate(pattern);
@@ -369,10 +486,11 @@ function emptyLeaderboardEntry(player) {
   return {
     playerId: player.id,
     name: player.name,
+    photoURL: player.photoURL || null,
     clanId: player.clanId || null,
     clanTag: player.clanTag || null,
-    snooker: { points: 0, ballsPotted: 0, highestBreak: 0, strikes: 0 },
-    eightball: { points: 0, ballsPotted: 0, strikes: 0 },
+    snooker: { points: 0, ballsPotted: 0, highestBreak: 0, strikes: 0, matchesPlayed: 0, wins: 0 },
+    eightball: { points: 0, ballsPotted: 0, strikes: 0, matchesPlayed: 0, wins: 0 },
   };
 }
 
@@ -388,6 +506,7 @@ function createEmptyMatch({ code, gameType, format, raceTo = 3, host }) {
     playersA[0] = {
       id: host.id,
       name: host.name,
+      photoURL: host.photoURL || null,
       isGuest: Boolean(host.isGuest),
       avatarHue: host.avatarHue || (host.isGuest ? 'slate' : pickHue(host.name)),
     };
@@ -408,6 +527,10 @@ function createEmptyMatch({ code, gameType, format, raceTo = 3, host }) {
     raceTo: raceTo || 3,
     rackWinner: null, // 'A' | 'B' | null
     rackWinReason: null, // 'eightball' | 'scratch' | null
+    matchFinished: false,
+    matchWinner: null, // 'A' | 'B' | null
+    matchHistoryId: null,
+    matchStats: {}, // { [playerId]: { ballsPotted, highestBreak, strikes } }
     teams: {
       A: { name: 'Team A', score: 0, framesWon: 0, strikes: 0, players: playersA },
       B: { name: 'Team B', score: 0, framesWon: 0, strikes: 0, players: playersB },
@@ -424,7 +547,7 @@ function createEmptyMatch({ code, gameType, format, raceTo = 3, host }) {
         timestamp: Date.now(),
       },
     ],
-    history: [], // Stack of { matchSnapshot, leaderboardEntryBefore, playerId }
+    history: [], // Stack of { matchSnapshot, leaderboardBeforeMap }
   };
 }
 
@@ -437,15 +560,40 @@ function getMatchSnapshot(match) {
  * REUSABLE UI COMPONENTS
  * ============================================================================ */
 
-function Avatar({ name, hue = 'emerald', isGuest = false, size = 'md' }) {
+function PlayerAvatar({ name, hue = 'emerald', photoURL = null, isGuest = false, size = 'md', className = '' }) {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photoURL]);
+
   const dims =
-    size === 'sm' ? 'h-8 w-8 text-xs' : size === 'lg' ? 'h-12 w-12 text-base' : 'h-10 w-10 text-sm';
+    size === 'xs'
+      ? 'h-6 w-6 text-[10px]'
+      : size === 'sm'
+        ? 'h-8 w-8 text-xs'
+        : size === 'lg'
+          ? 'h-12 w-12 text-base'
+          : size === 'xl'
+            ? 'h-20 w-20 text-2xl'
+            : 'h-10 w-10 text-sm';
   const colorClass = isGuest ? AVATAR_STYLES.slate : AVATAR_STYLES[hue] || AVATAR_STYLES.emerald;
+
   return (
     <div
-      className={`${dims} ${colorClass} shrink-0 rounded-full border font-bold tracking-tight flex items-center justify-center select-none`}
+      className={`${dims} ${colorClass} ${className} shrink-0 overflow-hidden rounded-full border font-bold tracking-tight flex items-center justify-center select-none`}
     >
-      {getInitials(name)}
+      {photoURL && !imgFailed ? (
+        <img
+          src={photoURL}
+          alt={name || 'Player avatar'}
+          className="h-full w-full object-cover"
+          onError={() => setImgFailed(true)}
+          referrerPolicy="no-referrer"
+        />
+      ) : (
+        <span>{getInitials(name)}</span>
+      )}
     </div>
   );
 }
@@ -567,6 +715,23 @@ export default function App() {
   const currentSeason = useMemo(() => getCurrentSeasonInfo(), []);
   const previousSeason = useMemo(() => getPreviousSeasonInfo(), []);
 
+  // Firebase Auth Gate state
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState(null);
+  const [emailVerified, setEmailVerified] = useState(false);
+  const isVerifiedUser = Boolean(firebaseUser && emailVerified);
+
+  // Full-screen Login / Verify form state
+  const [authMode, setAuthMode] = useState('signin'); // 'signin' | 'signup'
+  const [authDisplayName, setAuthDisplayName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [verifyCooldown, setVerifyCooldown] = useState(0);
+  const [verifyRefreshing, setVerifyRefreshing] = useState(false);
+
   const [tab, setTab] = useState('home'); // 'home' | 'lobby' | 'play' | 'ranks' | 'clans'
   const [currentUser, setCurrentUser] = useState(() => CueClubStore.getCurrentUser());
   const [profiles, setProfiles] = useState(() => CueClubStore.getProfiles());
@@ -580,11 +745,24 @@ export default function App() {
   const [clans, setClans] = useState(() => CueClubStore.getClans());
   const [rooms, setRooms] = useState(() => CueClubStore.getRooms());
   const [activeCode, setActiveCode] = useState(() => CueClubStore.getActiveMatchCode());
+  const [matchHistory, setMatchHistory] = useState([]);
 
-  // UI form state
-  const [loginName, setLoginName] = useState('');
-  const [guestLoginName, setGuestLoginName] = useState('');
-  const [showAuthModal, setShowAuthModal] = useState(false);
+  // Settings (Haptics & Keep Screen Awake)
+  const [settings, setSettings] = useState(() => CueClubStore.getSettings());
+  const wakeLockRef = useRef(null);
+  const [wakeLockActive, setWakeLockActive] = useState(false);
+
+  // Profile Modal state
+  const [showProfileModal, setShowProfileModal] = useState(false);
+  const [profileSection, setProfileSection] = useState('edit'); // 'edit' | 'stats' | 'history' | 'settings'
+  const [statsScope, setStatsScope] = useState('season'); // 'season' | 'career'
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editBio, setEditBio] = useState('');
+  const [editPreferredMode, setEditPreferredMode] = useState('both');
+  const [editPhotoURL, setEditPhotoURL] = useState(null);
+  const [compressingPhoto, setCompressingPhoto] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const photoInputRef = useRef(null);
 
   // Match creation state
   const [newGameType, setNewGameType] = useState('snooker');
@@ -638,6 +816,73 @@ export default function App() {
     };
   }, []);
 
+  // Resend verification email cooldown ticker
+  useEffect(() => {
+    if (verifyCooldown <= 0) return undefined;
+    const id = setTimeout(() => setVerifyCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(id);
+  }, [verifyCooldown]);
+
+  // Sync settings to localStorage & global haptics toggle
+  useEffect(() => {
+    globalHapticsEnabled = Boolean(settings.hapticsEnabled);
+    CueClubStore.setSettings(settings);
+  }, [settings]);
+
+  // Keep Screen Awake (Wake Lock API)
+  useEffect(() => {
+    if (!isVerifiedUser || !settings.wakeLockEnabled) {
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      setWakeLockActive(false);
+      return undefined;
+    }
+
+    let cancelled = false;
+    const requestLock = async () => {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.wakeLock ||
+        typeof navigator.wakeLock.request !== 'function' ||
+        document.visibilityState !== 'visible'
+      ) {
+        setWakeLockActive(false);
+        return;
+      }
+      try {
+        const lock = await navigator.wakeLock.request('screen');
+        if (cancelled) {
+          lock.release().catch(() => {});
+          return;
+        }
+        wakeLockRef.current = lock;
+        setWakeLockActive(true);
+        lock.addEventListener('release', () => {
+          setWakeLockActive(false);
+        });
+      } catch {
+        setWakeLockActive(false);
+      }
+    };
+
+    requestLock();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') requestLock();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      setWakeLockActive(false);
+    };
+  }, [isVerifiedUser, settings.wakeLockEnabled]);
+
   // Persist changes through CueClubStore
   useEffect(() => {
     if (currentUser) CueClubStore.setCurrentUser(currentUser);
@@ -676,6 +921,7 @@ export default function App() {
         nextBoard[docSnap.id] = {
           playerId: data.playerId || docSnap.id,
           name: data.name || 'Player',
+          photoURL: data.photoURL || null,
           clanId: data.clanId || null,
           clanTag: data.clanTag || null,
           snooker: {
@@ -683,11 +929,15 @@ export default function App() {
             ballsPotted: data.snooker?.ballsPotted || 0,
             highestBreak: data.snooker?.highestBreak || 0,
             strikes: data.snooker?.strikes || 0,
+            matchesPlayed: data.snooker?.matchesPlayed || 0,
+            wins: data.snooker?.wins || 0,
           },
           eightball: {
             points: data.eightball?.points || 0,
             ballsPotted: data.eightball?.ballsPotted || 0,
             strikes: data.eightball?.strikes || 0,
+            matchesPlayed: data.eightball?.matchesPlayed || 0,
+            wins: data.eightball?.wins || 0,
           },
         };
       }
@@ -695,8 +945,47 @@ export default function App() {
     return nextBoard;
   }, []);
 
+  // Build quick lookup map of verified profiles (for live photoURL & display names everywhere)
+  const profilesMap = useMemo(() => {
+    const map = {};
+    profiles.forEach((p) => {
+      if (p?.id) map[p.id] = p;
+    });
+    if (currentUser?.id) map[currentUser.id] = { ...(map[currentUser.id] || {}), ...currentUser };
+    return map;
+  }, [profiles, currentUser]);
+
+  // Real-time Firestore listener: verified player profiles (only when signed in & verified)
+  useEffect(() => {
+    if (!isVerifiedUser) return undefined;
+    const unsubscribe = onSnapshot(
+      collection(db, 'profiles'),
+      (snap) => {
+        const list = [];
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data) {
+            list.push({
+              ...data,
+              id: data.id || docSnap.id,
+              name: data.name || data.displayName || 'Player',
+              isGuest: false,
+            });
+          }
+        });
+        list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        setProfiles(list);
+      },
+      (err) => {
+        console.error('Firestore profiles listener error:', err);
+      }
+    );
+    return () => unsubscribe();
+  }, [isVerifiedUser]);
+
   // Real-time Firestore listener: current season leaderboard (auto-resets on the 25th)
   useEffect(() => {
+    if (!isVerifiedUser) return undefined;
     const unsubscribe = onSnapshot(
       collection(db, 'seasons', currentSeason.seasonId, 'leaderboard'),
       (snap) => {
@@ -709,11 +998,11 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, [currentSeason.seasonId, mapSeasonSnapshot]);
+  }, [isVerifiedUser, currentSeason.seasonId, mapSeasonSnapshot]);
 
   // Real-time Firestore listener: previous archived season (only while viewing Previous Season)
   useEffect(() => {
-    if (seasonView !== 'previous') return undefined;
+    if (!isVerifiedUser || seasonView !== 'previous') return undefined;
     const unsubscribe = onSnapshot(
       collection(db, 'seasons', previousSeason.seasonId, 'leaderboard'),
       (snap) => {
@@ -724,10 +1013,11 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, [seasonView, previousSeason.seasonId, mapSeasonSnapshot]);
+  }, [isVerifiedUser, seasonView, previousSeason.seasonId, mapSeasonSnapshot]);
 
   // Real-time Firestore listener: player-created clans
   useEffect(() => {
+    if (!isVerifiedUser) return undefined;
     const unsubscribe = onSnapshot(
       collection(db, 'clans'),
       (snap) => {
@@ -749,12 +1039,40 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, []);
+  }, [isVerifiedUser]);
 
-  // Auto-join room when app loads with ?room=XXXX in URL
+  // Real-time Firestore listener: current user's immutable match history
+  useEffect(() => {
+    if (!isVerifiedUser || !firebaseUser?.uid) {
+      setMatchHistory([]);
+      return undefined;
+    }
+    const q = query(
+      collection(db, 'matchHistory'),
+      where('participantIds', 'array-contains', firebaseUser.uid)
+    );
+    const unsubscribe = onSnapshot(
+      q,
+      (snap) => {
+        const items = [];
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data) items.push({ ...data, id: data.id || docSnap.id });
+        });
+        items.sort((a, b) => (b.completedAt || 0) - (a.completedAt || 0));
+        setMatchHistory(items);
+      },
+      (err) => {
+        console.error('Firestore matchHistory listener error:', err);
+      }
+    );
+    return () => unsubscribe();
+  }, [isVerifiedUser, firebaseUser?.uid]);
+
+  // Auto-join room when app loads with ?room=XXXX in URL (after email verified)
   const autoJoinedRoomRef = useRef(false);
   useEffect(() => {
-    if (autoJoinedRoomRef.current) return;
+    if (!isVerifiedUser || autoJoinedRoomRef.current) return;
     const params = new URLSearchParams(window.location.search);
     const code = (params.get('room') || '').replace(/\D/g, '').slice(0, 4);
     if (code.length !== 4) return;
@@ -772,11 +1090,11 @@ export default function App() {
         showToast(`Room ${code} not found`, 'error');
       }
     })();
-  }, [showToast]);
+  }, [isVerifiedUser, showToast]);
 
   // Real-time Firestore listener: active room (only apply if cloud updatedAt is newer)
   useEffect(() => {
-    if (!activeCode) return undefined;
+    if (!isVerifiedUser || !activeCode) return undefined;
     const unsubscribe = onSnapshot(
       doc(db, 'rooms', activeCode),
       (snap) => {
@@ -798,7 +1116,7 @@ export default function App() {
       }
     );
     return () => unsubscribe();
-  }, [activeCode]);
+  }, [isVerifiedUser, activeCode]);
 
   const activeMatch = activeCode ? rooms[activeCode] || null : null;
 
@@ -864,6 +1182,9 @@ export default function App() {
           }
         });
       }
+      if (result.matchHistoryRecord) {
+        saveMatchHistoryToCloud(result.matchHistoryRecord);
+      }
     },
     [activeCode, rooms, leaderboard, currentSeason.seasonId]
   );
@@ -873,24 +1194,36 @@ export default function App() {
     (board, player) => {
       if (!player || player.isGuest) return board;
       const liveClan = playerClanMap[player.id];
+      const liveProfile = profilesMap[player.id];
       const resolvedClanId = liveClan?.clanId ?? player.clanId ?? null;
       const resolvedClanTag = liveClan?.clanTag ?? player.clanTag ?? null;
+      const resolvedPhoto = liveProfile?.photoURL ?? player.photoURL ?? null;
       if (board[player.id]) {
         const cur = board[player.id];
-        if (
-          cur.name !== player.name ||
-          (resolvedClanId && cur.clanId !== resolvedClanId) ||
-          (resolvedClanTag && cur.clanTag !== resolvedClanTag)
-        ) {
-          return {
-            ...board,
-            [player.id]: {
-              ...cur,
-              name: player.name,
-              clanId: resolvedClanId || cur.clanId || null,
-              clanTag: resolvedClanTag || cur.clanTag || null,
-            },
-          };
+        const nextEntry = {
+          ...cur,
+          name: player.name,
+          photoURL: resolvedPhoto,
+          clanId: resolvedClanId || cur.clanId || null,
+          clanTag: resolvedClanTag || cur.clanTag || null,
+          snooker: {
+            points: cur.snooker?.points || 0,
+            ballsPotted: cur.snooker?.ballsPotted || 0,
+            highestBreak: cur.snooker?.highestBreak || 0,
+            strikes: cur.snooker?.strikes || 0,
+            matchesPlayed: cur.snooker?.matchesPlayed || 0,
+            wins: cur.snooker?.wins || 0,
+          },
+          eightball: {
+            points: cur.eightball?.points || 0,
+            ballsPotted: cur.eightball?.ballsPotted || 0,
+            strikes: cur.eightball?.strikes || 0,
+            matchesPlayed: cur.eightball?.matchesPlayed || 0,
+            wins: cur.eightball?.wins || 0,
+          },
+        };
+        if (JSON.stringify(cur) !== JSON.stringify(nextEntry)) {
+          return { ...board, [player.id]: nextEntry };
         }
         return board;
       }
@@ -898,194 +1231,485 @@ export default function App() {
         ...board,
         [player.id]: emptyLeaderboardEntry({
           ...player,
+          photoURL: resolvedPhoto,
           clanId: resolvedClanId,
           clanTag: resolvedClanTag,
         }),
       };
     },
-    [playerClanMap]
+    [playerClanMap, profilesMap]
   );
 
-  // Ensure a ranked player document exists in the current season without overwriting existing stats
-  const ensurePlayerInCloud = useCallback(
-    async (player) => {
-      if (!player || player.isGuest) return;
-      const cloudEntry = await fetchPlayerStatsFromCloud(currentSeason.seasonId, player.id);
+  // Sync verified Firebase Auth user profile & current-season leaderboard doc
+  const syncVerifiedAuthUser = useCallback(
+    async (fbUser) => {
+      if (!fbUser || !fbUser.emailVerified) return null;
+
+      const cloudProfile = await fetchProfileFromCloud(fbUser.uid);
+      const fallbackName =
+        fbUser.displayName || (fbUser.email ? fbUser.email.split('@')[0] : 'Player');
+      const resolvedName = (cloudProfile?.name || cloudProfile?.displayName || fallbackName).slice(0, 20);
+      const resolvedGooglePhoto = fbUser.photoURL || cloudProfile?.googlePhotoURL || null;
+      const resolvedPhoto =
+        cloudProfile && Object.prototype.hasOwnProperty.call(cloudProfile, 'photoURL')
+          ? cloudProfile.photoURL
+          : resolvedGooglePhoto;
+
+      const userObj = {
+        id: fbUser.uid,
+        name: resolvedName,
+        email: fbUser.email || cloudProfile?.email || null,
+        photoURL: resolvedPhoto || null,
+        googlePhotoURL: resolvedGooglePhoto,
+        bio: cloudProfile?.bio || '',
+        preferredMode: cloudProfile?.preferredMode || 'both',
+        isGuest: false,
+        avatarHue: cloudProfile?.avatarHue || pickHue(resolvedName),
+        clanId: cloudProfile?.clanId || null,
+        clanTag: cloudProfile?.clanTag || null,
+      };
+
+      setCurrentUser(userObj);
+      setProfiles((prev) => {
+        const idx = prev.findIndex((p) => p.id === userObj.id);
+        if (idx >= 0) {
+          const updated = [...prev];
+          updated[idx] = { ...updated[idx], ...userObj };
+          return updated;
+        }
+        return [...prev, userObj];
+      });
+
+      if (!cloudProfile) {
+        await syncProfileToCloud(userObj);
+      }
+
+      // Ensure season leaderboard doc exists without overwriting existing stats
+      const cloudEntry = await fetchPlayerStatsFromCloud(currentSeason.seasonId, userObj.id);
       if (cloudEntry) {
         const merged = {
           ...cloudEntry,
-          playerId: player.id,
-          name: player.name,
-          clanId: player.clanId ?? cloudEntry.clanId ?? null,
-          clanTag: player.clanTag ?? cloudEntry.clanTag ?? null,
+          playerId: userObj.id,
+          name: userObj.name,
+          photoURL: userObj.photoURL || null,
+          clanId: userObj.clanId ?? cloudEntry.clanId ?? null,
+          clanTag: userObj.clanTag ?? cloudEntry.clanTag ?? null,
+          snooker: {
+            points: cloudEntry.snooker?.points || 0,
+            ballsPotted: cloudEntry.snooker?.ballsPotted || 0,
+            highestBreak: cloudEntry.snooker?.highestBreak || 0,
+            strikes: cloudEntry.snooker?.strikes || 0,
+            matchesPlayed: cloudEntry.snooker?.matchesPlayed || 0,
+            wins: cloudEntry.snooker?.wins || 0,
+          },
+          eightball: {
+            points: cloudEntry.eightball?.points || 0,
+            ballsPotted: cloudEntry.eightball?.ballsPotted || 0,
+            strikes: cloudEntry.eightball?.strikes || 0,
+            matchesPlayed: cloudEntry.eightball?.matchesPlayed || 0,
+            wins: cloudEntry.eightball?.wins || 0,
+          },
         };
-        setLeaderboard((prev) => ({ ...prev, [player.id]: merged }));
+        setLeaderboard((prev) => ({ ...prev, [userObj.id]: merged }));
         if (
-          cloudEntry.name !== player.name ||
-          merged.clanId !== (cloudEntry.clanId ?? null) ||
-          merged.clanTag !== (cloudEntry.clanTag ?? null)
+          cloudEntry.name !== userObj.name ||
+          (cloudEntry.photoURL || null) !== (userObj.photoURL || null)
         ) {
           syncPlayerStatsToCloud(currentSeason.seasonId, merged);
         }
       } else {
-        const created = emptyLeaderboardEntry(player);
-        setLeaderboard((prev) => (prev[player.id] ? prev : { ...prev, [player.id]: created }));
+        const created = emptyLeaderboardEntry(userObj);
+        setLeaderboard((prev) => (prev[userObj.id] ? prev : { ...prev, [userObj.id]: created }));
         await syncPlayerStatsToCloud(currentSeason.seasonId, created);
       }
+
+      return userObj;
     },
     [currentSeason.seasonId]
   );
 
-  // Keep local profiles + per-player Firestore season doc synced for a Google user
-  const syncGoogleUserProfile = useCallback(
-    async (firebaseUser) => {
-      const existingLocal = profiles.find((p) => p.id === firebaseUser.uid);
-      const googleUser = {
-        id: firebaseUser.uid,
-        name: firebaseUser.displayName || firebaseUser.email,
-        email: firebaseUser.email,
-        photoURL: firebaseUser.photoURL || null,
-        isGuest: false,
-        avatarHue: pickHue(firebaseUser.displayName || 'Player'),
-        clanId: existingLocal?.clanId || null,
-        clanTag: existingLocal?.clanTag || null,
-      };
-
-      setCurrentUser((prev) => ({
-        ...googleUser,
-        clanId: prev?.id === googleUser.id ? prev.clanId || googleUser.clanId : googleUser.clanId,
-        clanTag: prev?.id === googleUser.id ? prev.clanTag || googleUser.clanTag : googleUser.clanTag,
-      }));
-      setProfiles((prev) => {
-        const idx = prev.findIndex((p) => p.id === googleUser.id);
-        if (idx >= 0) {
-          const updated = [...prev];
-          updated[idx] = { ...updated[idx], ...googleUser };
-          return updated;
-        }
-        return [...prev, googleUser];
-      });
-
-      setLeaderboard((prev) => ensureLeaderboardPlayer(prev, googleUser));
-      await ensurePlayerInCloud(googleUser);
-
-      return googleUser;
-    },
-    [profiles, ensureLeaderboardPlayer, ensurePlayerInCloud]
-  );
-
-  // Firebase Google Auth persistence across page refreshes
+  // Firebase Auth Gate listener (mandatory — blocks entire app when signed out or unverified)
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-      if (firebaseUser) {
-        syncGoogleUserProfile(firebaseUser);
+    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+      setFirebaseUser(fbUser || null);
+      setEmailVerified(Boolean(fbUser?.emailVerified));
+      setAuthReady(true);
+      if (fbUser?.emailVerified) {
+        syncVerifiedAuthUser(fbUser);
+      } else if (!fbUser) {
+        setCurrentUser(null);
+        setShowProfileModal(false);
+        setCloudSyncLive(false);
       }
     });
     return () => unsubscribe();
-  }, [syncGoogleUserProfile]);
+  }, [syncVerifiedAuthUser]);
+
+  // Open Profile modal and pre-fill editable fields
+  const openProfileModal = useCallback(
+    (section = 'edit') => {
+      if (!currentUser) return;
+      setEditDisplayName(currentUser.name || '');
+      setEditBio(currentUser.bio || '');
+      setEditPreferredMode(currentUser.preferredMode || 'both');
+      setEditPhotoURL(currentUser.photoURL || null);
+      setProfileSection(section);
+      setShowProfileModal(true);
+    },
+    [currentUser]
+  );
 
   /* -------------------- AUTH ACTIONS -------------------- */
 
+  const formatAuthError = (err) => {
+    const code = err?.code || '';
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+      return 'Invalid email or password. Please try again.';
+    }
+    if (code === 'auth/email-already-in-use') {
+      return 'An account with this email already exists. Try signing in.';
+    }
+    if (code === 'auth/weak-password') {
+      return 'Password must be at least 6 characters long.';
+    }
+    if (code === 'auth/invalid-email') {
+      return 'Please enter a valid email address.';
+    }
+    if (code === 'auth/too-many-requests') {
+      return 'Too many attempts. Please wait a moment and try again.';
+    }
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return 'Google sign-in was cancelled.';
+    }
+    if (code === 'auth/popup-blocked') {
+      return 'Pop-up blocked — allow pop-ups and try again.';
+    }
+    return err?.message || 'Authentication failed. Please try again.';
+  };
+
   const handleGoogleSignIn = async () => {
+    setAuthError('');
+    setAuthSubmitting(true);
     try {
       const result = await signInWithPopup(auth, googleProvider);
-      const googleUser = await syncGoogleUserProfile(result.user);
-      setShowAuthModal(false);
-      showToast(`Signed in with Google as ${googleUser.name}`, 'success');
-    } catch (err) {
-      if (err?.code === 'auth/popup-closed-by-user' || err?.code === 'auth/cancelled-popup-request') {
-        showToast('Google sign-in cancelled', 'info');
-      } else if (err?.code === 'auth/popup-blocked') {
-        showToast('Pop-up blocked — allow pop-ups and try again', 'warning');
-      } else {
-        console.error('Google sign-in error:', err);
-        showToast(err?.message || 'Google sign-in failed', 'error');
+      setFirebaseUser(result.user);
+      setEmailVerified(Boolean(result.user.emailVerified));
+      if (result.user.emailVerified) {
+        const userObj = await syncVerifiedAuthUser(result.user);
+        showToast(`Welcome, ${userObj?.name || result.user.displayName}!`, 'success');
       }
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg, err?.code === 'auth/popup-closed-by-user' ? 'info' : 'error');
+    } finally {
+      setAuthSubmitting(false);
     }
   };
 
-  const handleSignInByName = (e) => {
+  const handleEmailAuthSubmit = async (e) => {
     e.preventDefault();
-    const cleaned = loginName.trim();
-    if (!cleaned) {
-      showToast('Enter your name to sign in', 'warning');
+    setAuthError('');
+    const email = authEmail.trim();
+    if (!email || !authPassword) {
+      setAuthError('Please enter both email and password.');
       return;
     }
-    const existing = profiles.find((p) => p.name.toLowerCase() === cleaned.toLowerCase());
-    if (existing) {
-      setCurrentUser(existing);
-      setLeaderboard((prev) => ensureLeaderboardPlayer(prev, existing));
-      ensurePlayerInCloud(existing);
-      setLoginName('');
-      setShowAuthModal(false);
-      showToast(`Welcome back, ${existing.name}`, 'success');
+    setAuthSubmitting(true);
+    try {
+      if (authMode === 'signup') {
+        const desiredName = authDisplayName.trim().slice(0, 20);
+        if (desiredName && desiredName.length < 2) {
+          setAuthError('Display name must be at least 2 characters.');
+          setAuthSubmitting(false);
+          return;
+        }
+        const cred = await createUserWithEmailAndPassword(auth, email, authPassword);
+        if (desiredName) {
+          try {
+            await updateProfile(cred.user, { displayName: desiredName });
+          } catch {
+            // Non-blocking
+          }
+        }
+        await sendEmailVerification(cred.user);
+        setVerifyCooldown(30);
+        setFirebaseUser(cred.user);
+        setEmailVerified(Boolean(cred.user.emailVerified));
+        showToast('Verification email sent! Please check your inbox.', 'success');
+      } else {
+        const cred = await signInWithEmailAndPassword(auth, email, authPassword);
+        setFirebaseUser(cred.user);
+        setEmailVerified(Boolean(cred.user.emailVerified));
+        if (cred.user.emailVerified) {
+          await syncVerifiedAuthUser(cred.user);
+          showToast('Signed in successfully!', 'success');
+        } else {
+          showToast('Please verify your email before continuing.', 'warning');
+        }
+      }
+      setAuthPassword('');
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleForgotPassword = async () => {
+    setAuthError('');
+    const email = authEmail.trim();
+    if (!email) {
+      setAuthError('Enter your email address above first, then tap Forgot password.');
       return;
     }
-    const id = `prof-${slugifyName(cleaned) || Date.now()}-${Math.floor(Math.random() * 900 + 100)}`;
-    const newProfile = { id, name: cleaned, isGuest: false, avatarHue: pickHue(cleaned) };
-    setProfiles((prev) => [...prev, newProfile]);
-    setLeaderboard((prev) => ensureLeaderboardPlayer(prev, newProfile));
-    ensurePlayerInCloud(newProfile);
-    setCurrentUser(newProfile);
-    setLoginName('');
-    setShowAuthModal(false);
-    showToast(`Signed in as ${newProfile.name} (Ranked)`, 'success');
+    setAuthSubmitting(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      showToast(`Password reset email sent to ${email}`, 'success');
+    } catch (err) {
+      const msg = formatAuthError(err);
+      setAuthError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
 
-  const handleQuickSelectProfile = (profile) => {
-    setCurrentUser(profile);
-    setLeaderboard((prev) => ensureLeaderboardPlayer(prev, profile));
-    ensurePlayerInCloud(profile);
-    setShowAuthModal(false);
-    showToast(`Signed in as ${profile.name}`, 'success');
+  const handleRefreshVerification = async () => {
+    if (!auth.currentUser) return;
+    setVerifyRefreshing(true);
+    try {
+      await auth.currentUser.reload();
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setFirebaseUser(auth.currentUser);
+      setEmailVerified(verified);
+      if (verified) {
+        await syncVerifiedAuthUser(auth.currentUser);
+        showToast('Email verified! Welcome to CueClub Live.', 'success');
+      } else {
+        showToast('Not verified yet — click the link in your email and try again.', 'warning');
+      }
+    } catch (err) {
+      showToast(formatAuthError(err), 'error');
+    } finally {
+      setVerifyRefreshing(false);
+    }
   };
 
-  const handleContinueAsGuest = () => {
-    const nick = guestLoginName.trim() || `Guest ${Math.floor(10 + Math.random() * 89)}`;
-    const guest = {
-      id: `guest-${Date.now()}-${Math.floor(Math.random() * 999)}`,
-      name: nick,
-      isGuest: true,
-      avatarHue: 'slate',
-    };
-    setCurrentUser(guest);
-    setGuestLoginName('');
-    setShowAuthModal(false);
-    showToast(`Continuing as ${guest.name} (Unranked)`, 'info');
+  const handleResendVerification = async () => {
+    if (!auth.currentUser || verifyCooldown > 0) return;
+    try {
+      await sendEmailVerification(auth.currentUser);
+      setVerifyCooldown(30);
+      showToast(`Verification email resent to ${auth.currentUser.email}`, 'success');
+    } catch (err) {
+      showToast(formatAuthError(err), 'error');
+    }
   };
 
   const handleSignOut = async () => {
     try {
-      if (auth.currentUser) {
-        await signOut(auth);
-      }
+      await signOut(auth);
     } catch (err) {
       console.error('Firebase sign-out error:', err);
     }
+    setFirebaseUser(null);
+    setEmailVerified(false);
     setCurrentUser(null);
-    setShowAuthModal(false);
+    setShowProfileModal(false);
+    setAuthError('');
     setTab('home');
-    showToast('Signed out of club profile', 'info');
+    showToast('Signed out', 'info');
+  };
+
+  /* -------------------- PROFILE PHOTO & EDIT HANDLERS -------------------- */
+
+  const handlePhotoFileChange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !currentUser) return;
+    setCompressingPhoto(true);
+    try {
+      const dataUrl = await compressAvatarImage(file);
+      setEditPhotoURL(dataUrl);
+      const updatedUser = { ...currentUser, photoURL: dataUrl };
+      setCurrentUser(updatedUser);
+      setProfiles((prev) =>
+        prev.map((p) => (p.id === updatedUser.id ? { ...p, photoURL: dataUrl } : p))
+      );
+      await syncProfileToCloud(updatedUser);
+      setLeaderboard((prev) => {
+        if (!prev[updatedUser.id]) return prev;
+        const nextEntry = { ...prev[updatedUser.id], photoURL: dataUrl };
+        syncPlayerStatsToCloud(currentSeason.seasonId, nextEntry);
+        return { ...prev, [updatedUser.id]: nextEntry };
+      });
+      // Update photo inside active room if seated
+      if (activeCode && rooms[activeCode]) {
+        const curRoom = rooms[activeCode];
+        let touched = false;
+        const nextRoom = cloneObj(curRoom);
+        ['A', 'B'].forEach((t) => {
+          nextRoom.teams[t].players = nextRoom.teams[t].players.map((pl) => {
+            if (pl && pl.id === updatedUser.id) {
+              touched = true;
+              return { ...pl, photoURL: dataUrl };
+            }
+            return pl;
+          });
+        });
+        if (touched) {
+          nextRoom.updatedAt = Date.now();
+          setRooms((prev) => ({ ...prev, [activeCode]: nextRoom }));
+          syncRoomToCloud(activeCode, nextRoom);
+        }
+      }
+      showToast('Profile photo updated!', 'success');
+    } catch (err) {
+      showToast(err?.message || 'Failed to compress image', 'error');
+    } finally {
+      setCompressingPhoto(false);
+    }
+  };
+
+  const handleRemovePhoto = async () => {
+    if (!currentUser) return;
+    const resetTarget =
+      editPhotoURL && currentUser.googlePhotoURL && editPhotoURL !== currentUser.googlePhotoURL
+        ? currentUser.googlePhotoURL
+        : null;
+    setEditPhotoURL(resetTarget);
+    const updatedUser = { ...currentUser, photoURL: resetTarget };
+    setCurrentUser(updatedUser);
+    setProfiles((prev) =>
+      prev.map((p) => (p.id === updatedUser.id ? { ...p, photoURL: resetTarget } : p))
+    );
+    await syncProfileToCloud(updatedUser);
+    setLeaderboard((prev) => {
+      if (!prev[updatedUser.id]) return prev;
+      const nextEntry = { ...prev[updatedUser.id], photoURL: resetTarget };
+      syncPlayerStatsToCloud(currentSeason.seasonId, nextEntry);
+      return { ...prev, [updatedUser.id]: nextEntry };
+    });
+    if (activeCode && rooms[activeCode]) {
+      const curRoom = rooms[activeCode];
+      let touched = false;
+      const nextRoom = cloneObj(curRoom);
+      ['A', 'B'].forEach((t) => {
+        nextRoom.teams[t].players = nextRoom.teams[t].players.map((pl) => {
+          if (pl && pl.id === updatedUser.id) {
+            touched = true;
+            return { ...pl, photoURL: resetTarget };
+          }
+          return pl;
+        });
+      });
+      if (touched) {
+        nextRoom.updatedAt = Date.now();
+        setRooms((prev) => ({ ...prev, [activeCode]: nextRoom }));
+        syncRoomToCloud(activeCode, nextRoom);
+      }
+    }
+    showToast(resetTarget ? 'Reset to Google photo.' : 'Profile photo removed.', 'info');
+  };
+
+  const handleSaveProfile = async (e) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    const cleanName = editDisplayName.trim().slice(0, 20);
+    if (cleanName.length < 2) {
+      showToast('Display name must be 2–20 characters', 'warning');
+      return;
+    }
+    const cleanBio = editBio.trim().slice(0, 48);
+    setSavingProfile(true);
+    try {
+      const updatedUser = {
+        ...currentUser,
+        name: cleanName,
+        bio: cleanBio,
+        preferredMode: editPreferredMode,
+        photoURL: editPhotoURL || null,
+      };
+      setCurrentUser(updatedUser);
+      setProfiles((prev) => {
+        const idx = prev.findIndex((p) => p.id === updatedUser.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], ...updatedUser };
+          return copy;
+        }
+        return [...prev, updatedUser];
+      });
+
+      if (auth.currentUser && auth.currentUser.displayName !== cleanName) {
+        try {
+          await updateProfile(auth.currentUser, { displayName: cleanName });
+        } catch {
+          // Non-blocking
+        }
+      }
+
+      await syncProfileToCloud(updatedUser);
+
+      // Sync display name & photoURL to current-season leaderboard doc
+      setLeaderboard((prev) => {
+        const base = prev[updatedUser.id] || emptyLeaderboardEntry(updatedUser);
+        const nextEntry = {
+          ...base,
+          name: cleanName,
+          photoURL: editPhotoURL || null,
+        };
+        syncPlayerStatsToCloud(currentSeason.seasonId, nextEntry);
+        return { ...prev, [updatedUser.id]: nextEntry };
+      });
+
+      // Sync display name & photoURL into any active rooms where player is seated
+      const roomUpdates = {};
+      Object.values(rooms).forEach((room) => {
+        let changed = false;
+        const copy = cloneObj(room);
+        ['A', 'B'].forEach((t) => {
+          copy.teams[t].players = copy.teams[t].players.map((pl) => {
+            if (pl && pl.id === updatedUser.id) {
+              changed = true;
+              return { ...pl, name: cleanName, photoURL: editPhotoURL || null };
+            }
+            return pl;
+          });
+        });
+        if (changed) {
+          copy.updatedAt = Date.now();
+          roomUpdates[room.code] = copy;
+          syncRoomToCloud(room.code, copy);
+        }
+      });
+      if (Object.keys(roomUpdates).length > 0) {
+        setRooms((prev) => ({ ...prev, ...roomUpdates }));
+      }
+
+      showToast('Profile saved!', 'success');
+    } catch (err) {
+      showToast(err?.message || 'Failed to save profile', 'error');
+    } finally {
+      setSavingProfile(false);
+    }
   };
 
   /* -------------------- MATCH CREATION & QUICK JOIN -------------------- */
 
   const handleCreateMatch = () => {
-    const host =
-      currentUser || {
-        id: `guest-${Date.now()}`,
-        name: 'Guest Host',
-        isGuest: true,
-        avatarHue: 'slate',
-      };
-    if (!currentUser) setCurrentUser(host);
+    if (!currentUser) return;
     const code = generateRoomCode(rooms);
     const match = createEmptyMatch({
       code,
       gameType: newGameType,
       format: newFormat,
       raceTo: newRaceTo,
-      host,
+      host: currentUser,
     });
     setRooms((prev) => ({ ...prev, [code]: match }));
     syncRoomToCloud(code, match);
@@ -1172,6 +1796,7 @@ export default function App() {
       next.teams[teamKey].players[slotIndex] = {
         id: player.id,
         name: player.name,
+        photoURL: profilesMap[player.id]?.photoURL ?? player.photoURL ?? null,
         isGuest: Boolean(player.isGuest),
         avatarHue: player.avatarHue || (player.isGuest ? 'slate' : pickHue(player.name)),
       };
@@ -1188,6 +1813,7 @@ export default function App() {
     handleAssignSlot(teamKey, slotIndex, {
       id: `guest-${Date.now()}-${Math.floor(Math.random() * 999)}`,
       name: nick,
+      photoURL: null,
       isGuest: true,
       avatarHue: 'slate',
     });
@@ -1224,6 +1850,10 @@ export default function App() {
         next.currentBreak = 0;
         next.rackWinner = null;
         next.rackWinReason = null;
+        next.matchFinished = false;
+        next.matchWinner = null;
+        next.matchHistoryId = null;
+        next.matchStats = {};
         next.teams.A.score = 0;
         next.teams.B.score = 0;
         next.teams.A.framesWon = 0;
@@ -1281,6 +1911,7 @@ export default function App() {
               next.teams[teamKey].players[i] = {
                 id: candidate.id,
                 name: candidate.name,
+                photoURL: profilesMap[candidate.id]?.photoURL ?? candidate.photoURL ?? null,
                 isGuest: false,
                 avatarHue: candidate.avatarHue || pickHue(candidate.name),
               };
@@ -1290,6 +1921,7 @@ export default function App() {
               next.teams[teamKey].players[i] = {
                 id: `guest-auto-${teamKey}${i + 1}-${Date.now()}`,
                 name: `Guest ${teamKey}${i + 1}`,
+                photoURL: null,
                 isGuest: true,
                 avatarHue: 'slate',
               };
@@ -1344,13 +1976,33 @@ export default function App() {
     match.shotLog = [{ id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, timestamp: Date.now(), ...entry }, ...match.shotLog].slice(0, 30);
   };
 
-  const pushUndo = (match, matchBefore, playerId = null, boardBefore = null) => {
+  const pushUndo = (match, matchBefore, playerId = null, boardBefore = null, affectedIds = null) => {
+    let leaderboardBeforeMap = null;
+    if (Array.isArray(affectedIds) && boardBefore) {
+      leaderboardBeforeMap = {};
+      affectedIds.forEach((id) => {
+        leaderboardBeforeMap[id] = boardBefore[id] ? cloneObj(boardBefore[id]) : null;
+      });
+    } else if (playerId && boardBefore) {
+      leaderboardBeforeMap = {
+        [playerId]: boardBefore[playerId] ? cloneObj(boardBefore[playerId]) : null,
+      };
+    }
     const record = {
       matchSnapshot: matchBefore,
       playerId,
       leaderboardEntryBefore: playerId && boardBefore ? cloneObj(boardBefore[playerId] || null) : null,
+      leaderboardBeforeMap,
     };
     match.history = [...(match.history || []).slice(-49), record];
+  };
+
+  const ensureMatchStats = (match, playerId) => {
+    if (!match.matchStats) match.matchStats = {};
+    if (!match.matchStats[playerId]) {
+      match.matchStats[playerId] = { ballsPotted: 0, highestBreak: 0, strikes: 0 };
+    }
+    return match.matchStats[playerId];
   };
 
   const handleNextPlayer = (silentReset = false) => {
@@ -1408,9 +2060,13 @@ export default function App() {
     });
   };
 
-  // SNOOKER: Pot Ball (+1 to +7)
+  // SNOOKER: Pot Ball (+1 to +7 on table scoreboard; rank points awarded only on match win)
   const handleSnookerPot = (ball) => {
     commitMatchUpdate((match, board) => {
+      if (match.matchFinished) {
+        showToast('Match finished — start a rematch or switch rooms', 'warning');
+        return null;
+      }
       if (ball.key === 'red' && match.redsRemaining <= 0) {
         showToast('No reds remaining on the table', 'warning');
         return null;
@@ -1435,10 +2091,14 @@ export default function App() {
         trackedId = shooter.id;
         pushUndo(next, before, trackedId, board);
         const entry = nextBoard[trackedId];
-        entry.snooker.points += ball.value;
         entry.snooker.ballsPotted += 1;
         if (next.currentBreak > entry.snooker.highestBreak) {
           entry.snooker.highestBreak = next.currentBreak;
+        }
+        const mStats = ensureMatchStats(next, trackedId);
+        mStats.ballsPotted += 1;
+        if (next.currentBreak > mStats.highestBreak) {
+          mStats.highestBreak = next.currentBreak;
         }
       } else {
         pushUndo(next, before);
@@ -1554,11 +2214,15 @@ export default function App() {
     });
   };
 
-  // 8-BALL: Win Rack (+5 leaderboard pts)
+  // 8-BALL: Win Rack (table score +5; ranking points awarded only on official Match Finish)
   const handleEightBallWin = (viaBallTap = false) => {
     commitMatchUpdate((match, board) => {
+      if (match.matchFinished) {
+        showToast('Match finished — start a rematch or switch rooms', 'warning');
+        return null;
+      }
       if (match.rackWinner) {
-        showToast('Rack already finished — tap Next Rack', 'warning');
+        showToast('Rack already finished — tap Next Rack or Finish Match', 'warning');
         return null;
       }
       const order = buildTurnOrder(match);
@@ -1582,8 +2246,9 @@ export default function App() {
         nextBoard = ensureLeaderboardPlayer(nextBoard, shooter);
         trackedId = shooter.id;
         pushUndo(next, before, trackedId, board);
-        nextBoard[trackedId].eightball.points += 5;
         nextBoard[trackedId].eightball.ballsPotted += 1;
+        const mStats = ensureMatchStats(next, trackedId);
+        mStats.ballsPotted += 1;
       } else {
         pushUndo(next, before);
       }
@@ -1593,22 +2258,26 @@ export default function App() {
         text: `${viaBallTap ? 'Potted 8-Ball!' : '8-Ball Win!'} ${next.teams[slot.team].name} takes Rack #${next.frameNumber}`,
         playerName: shooter?.name || slot.label,
         team: slot.team,
-        points: '+5',
+        points: 'RACK',
         color: '#eab308',
       });
 
       triggerHaptic(20);
       triggerScorePulse(slot.team);
-      showToast(`8-Ball Rack Win! ${next.teams[slot.team].name} (+5 pts)`, 'success');
+      showToast(`8-Ball Rack Win! ${next.teams[slot.team].name}`, 'success');
       return { nextMatch: next, nextLeaderboard: nextBoard };
     });
   };
 
-  // 8-BALL: Scratch Loss (opponent wins rack, no +5 bonus)
+  // 8-BALL: Scratch Loss (opponent wins rack)
   const handleEightBallScratchLoss = () => {
     commitMatchUpdate((match) => {
+      if (match.matchFinished) {
+        showToast('Match finished — start a rematch or switch rooms', 'warning');
+        return null;
+      }
       if (match.rackWinner) {
-        showToast('Rack already finished — tap Next Rack', 'warning');
+        showToast('Rack already finished — tap Next Rack or Finish Match', 'warning');
         return null;
       }
       const order = buildTurnOrder(match);
@@ -1642,11 +2311,15 @@ export default function App() {
     });
   };
 
-  // 8-BALL: Tap ball 1–15
+  // 8-BALL: Tap ball 1–15 (ranking points awarded only on official Match Finish)
   const handlePoolBallTap = (ball) => {
     if (!activeMatch) return;
+    if (activeMatch.matchFinished) {
+      showToast('Match finished — start a rematch or switch rooms', 'warning');
+      return;
+    }
     if (activeMatch.rackWinner) {
-      showToast('Rack finished — tap Next Rack to continue', 'warning');
+      showToast('Rack finished — tap Next Rack or Finish Match', 'warning');
       return;
     }
     if (activeMatch.pottedBalls.includes(ball.num)) {
@@ -1675,8 +2348,9 @@ export default function App() {
         nextBoard = ensureLeaderboardPlayer(nextBoard, shooter);
         trackedId = shooter.id;
         pushUndo(next, before, trackedId, board);
-        nextBoard[trackedId].eightball.points += 1;
         nextBoard[trackedId].eightball.ballsPotted += 1;
+        const mStats = ensureMatchStats(next, trackedId);
+        mStats.ballsPotted += 1;
       } else {
         pushUndo(next, before);
       }
@@ -1692,7 +2366,7 @@ export default function App() {
 
       triggerHaptic(20);
       triggerScorePulse(slot.team);
-      showToast(`Ball #${ball.num} potted by ${shooter?.name || slot.label} (+1 pt)`, 'success');
+      showToast(`Ball #${ball.num} potted by ${shooter?.name || slot.label}`, 'success');
       return { nextMatch: next, nextLeaderboard: nextBoard };
     });
   };
@@ -1722,6 +2396,8 @@ export default function App() {
         trackedId = attributedPlayer.id;
         pushUndo(next, before, trackedId, board);
         nextBoard[trackedId][modeKey].strikes += delta;
+        const mStats = ensureMatchStats(next, trackedId);
+        mStats.strikes += delta;
       } else if (attributedPlayer && !attributedPlayer.isGuest && delta < 0) {
         nextBoard = ensureLeaderboardPlayer(nextBoard, attributedPlayer);
         trackedId = attributedPlayer.id;
@@ -1730,6 +2406,8 @@ export default function App() {
           0,
           nextBoard[trackedId][modeKey].strikes + delta
         );
+        const mStats = ensureMatchStats(next, trackedId);
+        mStats.strikes = Math.max(0, mStats.strikes + delta);
       } else {
         pushUndo(next, before);
       }
@@ -1761,6 +2439,135 @@ export default function App() {
     });
   };
 
+  // OFFICIAL MATCH FINISH: Awards +10 ranking pts to winners, increments matchesPlayed/wins, writes immutable matchHistory
+  const handleFinishMatch = (winnerTeam) => {
+    if (!activeMatch) return;
+    if (activeMatch.matchFinished) {
+      showToast('This match has already been finalized', 'info');
+      return;
+    }
+    if (winnerTeam !== 'A' && winnerTeam !== 'B') return;
+
+    commitMatchUpdate((match, board) => {
+      if (match.matchFinished) return null;
+      const before = getMatchSnapshot(match);
+      const next = cloneObj(match);
+      let nextBoard = cloneObj(board);
+      const modeKey = next.gameType === 'snooker' ? 'snooker' : 'eightball';
+
+      const teamAPlayers = (next.teams.A.players || []).filter(Boolean);
+      const teamBPlayers = (next.teams.B.players || []).filter(Boolean);
+      const rankedA = teamAPlayers.filter((p) => !p.isGuest);
+      const rankedB = teamBPlayers.filter((p) => !p.isGuest);
+      const allRanked = [...rankedA, ...rankedB];
+      const affectedIds = allRanked.map((p) => p.id);
+
+      // Snapshot affected players BEFORE updating so Undo restores everyone
+      pushUndo(next, before, null, board, affectedIds);
+
+      allRanked.forEach((p) => {
+        nextBoard = ensureLeaderboardPlayer(nextBoard, p);
+      });
+
+      rankedA.forEach((p) => {
+        const entry = nextBoard[p.id];
+        entry[modeKey].matchesPlayed = (entry[modeKey].matchesPlayed || 0) + 1;
+        if (winnerTeam === 'A') {
+          entry[modeKey].wins = (entry[modeKey].wins || 0) + 1;
+          entry[modeKey].points = (entry[modeKey].points || 0) + MATCH_WIN_POINTS;
+        }
+      });
+
+      rankedB.forEach((p) => {
+        const entry = nextBoard[p.id];
+        entry[modeKey].matchesPlayed = (entry[modeKey].matchesPlayed || 0) + 1;
+        if (winnerTeam === 'B') {
+          entry[modeKey].wins = (entry[modeKey].wins || 0) + 1;
+          entry[modeKey].points = (entry[modeKey].points || 0) + MATCH_WIN_POINTS;
+        }
+      });
+
+      const completedAt = Date.now();
+      const historyId = `${next.code}-${completedAt}`;
+      next.matchFinished = true;
+      next.matchWinner = winnerTeam;
+      next.matchHistoryId = historyId;
+
+      const participantIds = [...new Set(affectedIds)];
+      const playerStats = {};
+      allRanked.forEach((p) => {
+        const ms = next.matchStats?.[p.id] || {};
+        playerStats[p.id] = {
+          ballsPotted: ms.ballsPotted || 0,
+          highestBreak: ms.highestBreak || 0,
+          strikes: ms.strikes || 0,
+        };
+      });
+
+      const matchHistoryRecord =
+        participantIds.length > 0
+          ? {
+              id: historyId,
+              roomCode: next.code,
+              gameType: next.gameType,
+              format: next.format,
+              seasonId: currentSeason.seasonId,
+              seasonLabel: currentSeason.label,
+              winnerTeam,
+              teamAName: next.teams.A.name,
+              teamBName: next.teams.B.name,
+              scoreA: next.gameType === 'snooker' ? next.teams.A.score : next.teams.A.framesWon,
+              scoreB: next.gameType === 'snooker' ? next.teams.B.score : next.teams.B.framesWon,
+              framesA: next.teams.A.framesWon,
+              framesB: next.teams.B.framesWon,
+              participantIds,
+              participants: {
+                A: teamAPlayers.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  photoURL: profilesMap[p.id]?.photoURL ?? p.photoURL ?? null,
+                  isGuest: Boolean(p.isGuest),
+                })),
+                B: teamBPlayers.map((p) => ({
+                  id: p.id,
+                  name: p.name,
+                  photoURL: profilesMap[p.id]?.photoURL ?? p.photoURL ?? null,
+                  isGuest: Boolean(p.isGuest),
+                })),
+              },
+              playerStats,
+              pointsAwarded: MATCH_WIN_POINTS,
+              completedAt,
+            }
+          : null;
+
+      pushLog(next, {
+        type: 'win',
+        text: `Match Finished! ${next.teams[winnerTeam].name} wins (+${MATCH_WIN_POINTS} rank pts to winners)`,
+        playerName: next.teams[winnerTeam].name,
+        team: winnerTeam,
+        points: `+${MATCH_WIN_POINTS}`,
+        color: '#eab308',
+      });
+
+      triggerHaptic([30, 50, 30]);
+      triggerScorePulse(winnerTeam);
+      showToast(
+        `${next.teams[winnerTeam].name} wins the match! +${MATCH_WIN_POINTS} rank pts awarded`,
+        'success'
+      );
+
+      // Optimistically prepend to local matchHistory if currentUser participated
+      if (matchHistoryRecord && currentUser && participantIds.includes(currentUser.id)) {
+        setMatchHistory((prev) =>
+          [matchHistoryRecord, ...prev.filter((m) => m.id !== matchHistoryRecord.id)].slice(0, 30)
+        );
+      }
+
+      return { nextMatch: next, nextLeaderboard: nextBoard, matchHistoryRecord };
+    });
+  };
+
   // UNDO last action (reverts BOTH scoreboard AND individual leaderboard stats!)
   const handleUndo = () => {
     if (!activeMatch || !activeMatch.history?.length) {
@@ -1774,7 +2581,15 @@ export default function App() {
       restored.history = historyStack;
 
       const nextBoard = { ...board };
-      if (last.playerId) {
+      if (last.leaderboardBeforeMap) {
+        Object.entries(last.leaderboardBeforeMap).forEach(([pid, prevEntry]) => {
+          if (prevEntry) {
+            nextBoard[pid] = cloneObj(prevEntry);
+          } else {
+            delete nextBoard[pid];
+          }
+        });
+      } else if (last.playerId) {
         if (last.leaderboardEntryBefore) {
           nextBoard[last.playerId] = cloneObj(last.leaderboardEntryBefore);
         } else {
@@ -1818,6 +2633,42 @@ export default function App() {
     });
   };
 
+  // START REMATCH (fresh match after finish)
+  const handleRematch = () => {
+    commitMatchUpdate((match) => {
+      const next = cloneObj(match);
+      next.frameNumber = 1;
+      next.turnIndex = 0;
+      next.currentBreak = 0;
+      next.redsRemaining = 15;
+      next.pottedBalls = [];
+      next.groupAssignments = { A: null, B: null };
+      next.rackWinner = null;
+      next.rackWinReason = null;
+      next.matchFinished = false;
+      next.matchWinner = null;
+      next.matchHistoryId = null;
+      next.matchStats = {};
+      next.teams.A.score = 0;
+      next.teams.B.score = 0;
+      next.teams.A.framesWon = 0;
+      next.teams.B.framesWon = 0;
+      next.teams.A.strikes = 0;
+      next.teams.B.strikes = 0;
+      next.history = [];
+      pushLog(next, {
+        type: 'info',
+        text: `Rematch started — ${next.gameType === 'snooker' ? 'Frame' : 'Rack'} #1`,
+        playerName: null,
+        team: null,
+        points: null,
+        color: '#eab308',
+      });
+      showToast('Rematch ready! Scores reset cleanly', 'success');
+      return { nextMatch: next };
+    });
+  };
+
   /* -------------------- LEADERBOARD & CLAN COMPUTATION -------------------- */
 
   const activeLeaderboard = seasonView === 'previous' ? prevLeaderboard : leaderboard;
@@ -1831,33 +2682,57 @@ export default function App() {
           (seasonView === 'current' ? playerClanMap[entry.playerId]?.clanTag : null) ||
           entry.clanTag ||
           null;
+        const resolvedPhoto =
+          profilesMap[entry.playerId]?.photoURL ?? entry.photoURL ?? null;
         if (rankFilter === 'snooker') {
+          const matchesPlayed = entry.snooker?.matchesPlayed || 0;
+          const wins = entry.snooker?.wins || 0;
+          const winRate = matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 100) : 0;
           return {
             playerId: entry.playerId,
             name: entry.name,
+            photoURL: resolvedPhoto,
             clanTag: resolvedTag,
             points: entry.snooker?.points || 0,
+            wins,
+            matchesPlayed,
+            winRate,
             ballsPotted: entry.snooker?.ballsPotted || 0,
             highestBreak: entry.snooker?.highestBreak || 0,
             strikes: entry.snooker?.strikes || 0,
           };
         }
         if (rankFilter === 'eightball') {
+          const matchesPlayed = entry.eightball?.matchesPlayed || 0;
+          const wins = entry.eightball?.wins || 0;
+          const winRate = matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 100) : 0;
           return {
             playerId: entry.playerId,
             name: entry.name,
+            photoURL: resolvedPhoto,
             clanTag: resolvedTag,
             points: entry.eightball?.points || 0,
+            wins,
+            matchesPlayed,
+            winRate,
             ballsPotted: entry.eightball?.ballsPotted || 0,
             highestBreak: 0,
             strikes: entry.eightball?.strikes || 0,
           };
         }
+        const matchesPlayed =
+          (entry.snooker?.matchesPlayed || 0) + (entry.eightball?.matchesPlayed || 0);
+        const wins = (entry.snooker?.wins || 0) + (entry.eightball?.wins || 0);
+        const winRate = matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 100) : 0;
         return {
           playerId: entry.playerId,
           name: entry.name,
+          photoURL: resolvedPhoto,
           clanTag: resolvedTag,
           points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
+          wins,
+          matchesPlayed,
+          winRate,
           ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
           highestBreak: entry.snooker?.highestBreak || 0,
           strikes: (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0),
@@ -1866,8 +2741,10 @@ export default function App() {
       .sort(
         (a, b) =>
           b.points - a.points ||
-          b.ballsPotted - a.ballsPotted ||
+          b.wins - a.wins ||
+          b.winRate - a.winRate ||
           b.highestBreak - a.highestBreak ||
+          b.ballsPotted - a.ballsPotted ||
           a.strikes - b.strikes ||
           a.name.localeCompare(b.name)
       );
@@ -1881,32 +2758,45 @@ export default function App() {
       const sameAsPrev =
         prev &&
         prev.points === row.points &&
-        prev.ballsPotted === row.ballsPotted &&
+        prev.wins === row.wins &&
+        prev.winRate === row.winRate &&
         prev.highestBreak === row.highestBreak &&
+        prev.ballsPotted === row.ballsPotted &&
         prev.strikes === row.strikes;
       const numericRank = sameAsPrev ? lastRank : idx + 1;
       lastRank = numericRank;
       return { ...row, rank: numericRank, displayRank: numericRank, isTied: Boolean(sameAsPrev) };
     });
-  }, [activeLeaderboard, rankFilter, seasonView, playerClanMap]);
+  }, [activeLeaderboard, rankFilter, seasonView, playerClanMap, profilesMap]);
 
   const currentUserRank = useMemo(() => {
     if (!currentUser || currentUser.isGuest) return null;
     const entries = Object.values(leaderboard || {});
     const sorted = entries
-      .map((entry) => ({
-        playerId: entry.playerId,
-        name: entry.name,
-        points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
-        ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
-        highestBreak: entry.snooker?.highestBreak || 0,
-        strikes: (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0),
-      }))
+      .map((entry) => {
+        const matchesPlayed =
+          (entry.snooker?.matchesPlayed || 0) + (entry.eightball?.matchesPlayed || 0);
+        const wins = (entry.snooker?.wins || 0) + (entry.eightball?.wins || 0);
+        const winRate = matchesPlayed > 0 ? Math.round((wins / matchesPlayed) * 100) : 0;
+        return {
+          playerId: entry.playerId,
+          name: entry.name,
+          points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
+          wins,
+          matchesPlayed,
+          winRate,
+          ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
+          highestBreak: entry.snooker?.highestBreak || 0,
+          strikes: (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0),
+        };
+      })
       .sort(
         (a, b) =>
           b.points - a.points ||
-          b.ballsPotted - a.ballsPotted ||
+          b.wins - a.wins ||
+          b.winRate - a.winRate ||
           b.highestBreak - a.highestBreak ||
+          b.ballsPotted - a.ballsPotted ||
           a.strikes - b.strikes ||
           a.name.localeCompare(b.name)
       );
@@ -1915,6 +2805,58 @@ export default function App() {
     const row = sorted[idx];
     return { ...row, rank: row.points > 0 ? idx + 1 : null };
   }, [leaderboard, currentUser]);
+
+  // Read-only Season & Career Stats for Profile Modal
+  const userSeasonStats = useMemo(() => {
+    if (!currentUser) {
+      return { points: 0, matches: 0, wins: 0, winRate: 0, ballsPotted: 0, highestBreak: 0, strikes: 0 };
+    }
+    const entry = leaderboard[currentUser.id];
+    const points = (entry?.snooker?.points || 0) + (entry?.eightball?.points || 0);
+    const matches = (entry?.snooker?.matchesPlayed || 0) + (entry?.eightball?.matchesPlayed || 0);
+    const wins = (entry?.snooker?.wins || 0) + (entry?.eightball?.wins || 0);
+    const winRate = matches > 0 ? Math.round((wins / matches) * 100) : 0;
+    const ballsPotted = (entry?.snooker?.ballsPotted || 0) + (entry?.eightball?.ballsPotted || 0);
+    const highestBreak = entry?.snooker?.highestBreak || 0;
+    const strikes = (entry?.snooker?.strikes || 0) + (entry?.eightball?.strikes || 0);
+    return { points, matches, wins, winRate, ballsPotted, highestBreak, strikes };
+  }, [leaderboard, currentUser]);
+
+  const userCareerStats = useMemo(() => {
+    if (!currentUser) {
+      return { points: 0, matches: 0, wins: 0, winRate: 0, ballsPotted: 0, highestBreak: 0, strikes: 0 };
+    }
+    let points = 0;
+    let matches = 0;
+    let wins = 0;
+    let ballsPotted = 0;
+    let highestBreak = 0;
+    let strikes = 0;
+    matchHistory.forEach((m) => {
+      const inA = (m.participants?.A || []).some((p) => p.id === currentUser.id);
+      const inB = (m.participants?.B || []).some((p) => p.id === currentUser.id);
+      if (!inA && !inB) return;
+      matches += 1;
+      const myTeam = inA ? 'A' : 'B';
+      if (m.winnerTeam === myTeam) {
+        wins += 1;
+        points += m.pointsAwarded || MATCH_WIN_POINTS;
+      }
+      const ps = m.playerStats?.[currentUser.id] || {};
+      ballsPotted += ps.ballsPotted || 0;
+      if ((ps.highestBreak || 0) > highestBreak) highestBreak = ps.highestBreak;
+      strikes += ps.strikes || 0;
+    });
+    // Ensure career never looks smaller than current season totals
+    points = Math.max(points, userSeasonStats.points);
+    matches = Math.max(matches, userSeasonStats.matches);
+    wins = Math.max(wins, userSeasonStats.wins);
+    ballsPotted = Math.max(ballsPotted, userSeasonStats.ballsPotted);
+    highestBreak = Math.max(highestBreak, userSeasonStats.highestBreak);
+    strikes = Math.max(strikes, userSeasonStats.strikes);
+    const winRate = matches > 0 ? Math.round((wins / matches) * 100) : 0;
+    return { points, matches, wins, winRate, ballsPotted, highestBreak, strikes };
+  }, [matchHistory, currentUser, userSeasonStats]);
 
   // Live Clan Leaderboard summing current season stats across each clan's members
   const clanRankedRows = useMemo(() => {
@@ -2159,7 +3101,310 @@ export default function App() {
   ];
 
   /* ==========================================================================
-   * RENDER
+   * MANDATORY FULL-SCREEN AUTH GATE (NO BYPASS)
+   * ========================================================================== */
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#0b1120] text-slate-100 flex flex-col items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-4">
+          <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-felt border border-gold/50 shadow-felt animate-pulse">
+            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-slate-950 ring-1 ring-slate-700">
+              <span className="flex h-3.5 w-3.5 items-center justify-center rounded-full bg-white text-[9px] font-black text-slate-950">
+                8
+              </span>
+            </div>
+          </div>
+          <div className="text-center space-y-1">
+            <div className="font-display text-2xl font-extrabold tracking-wide text-white">
+              CueClub <span className="text-gold">Live</span>
+            </div>
+            <p className="text-xs font-medium text-emerald-300/80">Checking account session...</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!firebaseUser) {
+    return (
+      <div className="min-h-screen bg-[#0b1120] text-slate-100 flex flex-col items-center justify-center px-3 py-8 sm:p-6 relative overflow-x-hidden">
+        <div
+          className="pointer-events-none fixed inset-0 opacity-40"
+          style={{
+            background:
+              'radial-gradient(ellipse 65% 45% at 50% 0%, rgba(15, 81, 50, 0.55), transparent 70%), radial-gradient(ellipse 40% 35% at 85% 95%, rgba(234, 179, 8, 0.12), transparent 70%)',
+          }}
+          aria-hidden="true"
+        />
+
+        <div className="relative z-10 w-full max-w-[400px] min-w-0 rounded-2xl border border-club-border bg-club-surface/95 p-5 sm:p-7 shadow-2xl space-y-5 backdrop-blur-md">
+          {/* Brand Header */}
+          <div className="flex flex-col items-center text-center space-y-2.5">
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-felt border border-gold/55 shadow-felt">
+              <div className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-950 ring-1 ring-slate-700">
+                <span className="flex h-3 w-3 items-center justify-center rounded-full bg-white text-[8px] font-black text-slate-950">
+                  8
+                </span>
+              </div>
+            </div>
+            <div>
+              <h1 className="font-display text-3xl font-extrabold tracking-wide text-white leading-none">
+                CueClub <span className="text-gold">Live</span>
+              </h1>
+              <p className="mt-1.5 text-[11px] font-semibold uppercase tracking-[0.18em] text-emerald-400">
+                Verified Club Access Only
+              </p>
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed max-w-xs">
+              Sign in with Google or a verified email account to join live tables, track stats, and compete in monthly seasons.
+            </p>
+          </div>
+
+          {/* Primary: Continue with Google */}
+          <div className="space-y-3">
+            <button
+              type="button"
+              disabled={authSubmitting}
+              onClick={handleGoogleSignIn}
+              className="w-full flex items-center justify-center gap-2.5 rounded-xl bg-white px-4 py-3 text-sm font-bold text-slate-950 hover:bg-slate-100 active:scale-[0.99] transition-all shadow-md disabled:opacity-60"
+            >
+              <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                <path
+                  fill="#4285F4"
+                  d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
+                />
+                <path
+                  fill="#34A853"
+                  d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
+                />
+                <path
+                  fill="#FBBC05"
+                  d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
+                />
+                <path
+                  fill="#EA4335"
+                  d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
+                />
+              </svg>
+              <span>Continue with Google</span>
+            </button>
+
+            <div className="flex items-center gap-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              <span className="h-px flex-1 bg-club-border" />
+              <span>or with email</span>
+              <span className="h-px flex-1 bg-club-border" />
+            </div>
+          </div>
+
+          {/* Sign In / Create Account Toggle */}
+          <div className="grid grid-cols-2 rounded-xl border border-club-border bg-[#0b1120] p-1">
+            {[
+              { id: 'signin', label: 'Sign In' },
+              { id: 'signup', label: 'Create Account' },
+            ].map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  setAuthMode(m.id);
+                  setAuthError('');
+                }}
+                className={`rounded-lg py-2 text-xs font-bold transition-all ${
+                  authMode === m.id
+                    ? 'bg-felt text-white ring-1 ring-emerald-400/40 shadow-sm'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Email & Password Form */}
+          <form onSubmit={handleEmailAuthSubmit} className="space-y-3">
+            {authMode === 'signup' && (
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Display Name (optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={20}
+                  value={authDisplayName}
+                  onChange={(e) => setAuthDisplayName(e.target.value)}
+                  placeholder="e.g. Alex Carter"
+                  autoComplete="name"
+                  className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                Email Address
+              </label>
+              <input
+                type="email"
+                required
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="you@example.com"
+                autoComplete="email"
+                className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                  Password
+                </label>
+                {authMode === 'signin' && (
+                  <button
+                    type="button"
+                    disabled={authSubmitting}
+                    onClick={handleForgotPassword}
+                    className="text-[11px] font-semibold text-gold hover:text-gold-bright transition-colors"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={authPassword}
+                  onChange={(e) => setAuthPassword(e.target.value)}
+                  placeholder={authMode === 'signup' ? 'At least 6 characters' : 'Enter password'}
+                  autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                  className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] pl-3.5 pr-10 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-white"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
+              </div>
+            </div>
+
+            {authError && (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 leading-snug">
+                {authError}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={authSubmitting}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gold py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-[0.99] transition-all shadow-lg disabled:opacity-60"
+            >
+              <Mail className="h-4 w-4" />
+              <span>
+                {authSubmitting
+                  ? authMode === 'signup'
+                    ? 'Creating Account...'
+                    : 'Signing In...'
+                  : authMode === 'signup'
+                    ? 'Create Account & Verify Email'
+                    : 'Sign In'}
+              </span>
+            </button>
+          </form>
+
+          <p className="text-center text-[11px] text-slate-500 leading-snug">
+            New email accounts must confirm their verification link before entering the club.
+          </p>
+        </div>
+
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
+      </div>
+    );
+  }
+
+  if (!emailVerified) {
+    return (
+      <div className="min-h-screen bg-[#0b1120] text-slate-100 flex flex-col items-center justify-center px-3 py-8 sm:p-6 relative overflow-x-hidden">
+        <div
+          className="pointer-events-none fixed inset-0 opacity-40"
+          style={{
+            background:
+              'radial-gradient(ellipse 65% 45% at 50% 0%, rgba(15, 81, 50, 0.55), transparent 70%), radial-gradient(ellipse 40% 35% at 85% 95%, rgba(234, 179, 8, 0.12), transparent 70%)',
+          }}
+          aria-hidden="true"
+        />
+
+        <div className="relative z-10 w-full max-w-[400px] min-w-0 rounded-2xl border border-gold/45 bg-club-surface/95 p-5 sm:p-7 shadow-2xl space-y-5 text-center backdrop-blur-md">
+          <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-gold/50 bg-gold/15 text-gold">
+            <Mail className="h-7 w-7" />
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
+              One Step Left
+            </p>
+            <h1 className="font-display text-3xl font-extrabold text-white">
+              Verify Your Email
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+              We sent a verification link to:
+            </p>
+            <div className="rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2 font-mono text-xs font-bold text-emerald-300 break-all">
+              {firebaseUser.email}
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed">
+              Click the link in your inbox (check Spam/Junk too), then tap the refresh button below to enter CueClub Live.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              disabled={verifyRefreshing}
+              onClick={handleRefreshVerification}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-felt-bright py-3 text-sm font-extrabold text-white hover:bg-emerald-500 active:scale-[0.99] transition-all disabled:opacity-60"
+            >
+              <RefreshCw className={`h-4 w-4 ${verifyRefreshing ? 'animate-spin' : ''}`} />
+              <span>{verifyRefreshing ? 'Checking...' : "I've Verified — Refresh"}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={verifyCooldown > 0}
+              onClick={handleResendVerification}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-gold/45 bg-gold/10 py-2.5 text-xs font-bold text-gold hover:bg-gold/20 transition-colors disabled:opacity-50"
+            >
+              <Mail className="h-3.5 w-3.5" />
+              <span>
+                {verifyCooldown > 0
+                  ? `Resend Verification Email (${verifyCooldown}s)`
+                  : 'Resend Verification Email'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-club-border bg-club-card py-2.5 text-xs font-bold text-slate-300 hover:border-rose-500/60 hover:text-rose-300 transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+
+        <Toast toast={toast} onDismiss={() => setToast(null)} />
+      </div>
+    );
+  }
+
+  /* ==========================================================================
+   * RENDER (AUTHENTICATED & EMAIL-VERIFIED)
    * ========================================================================== */
 
   return (
@@ -2231,28 +3476,25 @@ export default function App() {
               </button>
             )}
 
-            {currentUser ? (
+            {currentUser && (
               <button
                 type="button"
-                onClick={() => setShowAuthModal(true)}
+                onClick={() => openProfileModal('edit')}
                 className="flex items-center gap-2 rounded-xl border border-club-border bg-club-surface px-2.5 py-1.5 hover:border-emerald-500/50 transition-colors"
+                title="Profile, Stats & Settings"
               >
-                <Avatar name={currentUser.name} hue={currentUser.avatarHue} isGuest={currentUser.isGuest} size="sm" />
+                <PlayerAvatar
+                  name={currentUser.name}
+                  photoURL={currentUser.photoURL}
+                  hue={currentUser.avatarHue}
+                  size="sm"
+                />
                 <div className="hidden sm:block text-left leading-tight max-w-[120px]">
                   <div className="truncate text-xs font-bold text-white">{currentUser.name}</div>
-                  <div className={`text-[10px] font-semibold ${currentUser.isGuest ? 'text-slate-400' : 'text-emerald-400'}`}>
-                    {currentUser.isGuest ? 'Guest · Unranked' : 'Club Ranked'}
+                  <div className="text-[10px] font-semibold text-emerald-400">
+                    {currentUser.bio ? currentUser.bio : 'Profile & Settings'}
                   </div>
                 </div>
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setShowAuthModal(true)}
-                className="flex items-center gap-1.5 rounded-xl bg-felt-bright px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors"
-              >
-                <User className="h-3.5 w-3.5" />
-                Sign In
               </button>
             )}
           </div>
@@ -2280,65 +3522,56 @@ export default function App() {
                   </p>
                 </div>
 
-                {/* Signed-in Status or Sign In CTA */}
-                <div className="w-full md:w-auto rounded-xl border border-white/15 bg-[#0b1120]/70 p-3.5 sm:p-4 backdrop-blur-sm md:min-w-[260px]">
-                  {currentUser ? (
+                {/* Signed-in Player Profile & Quick Actions */}
+                <div className="w-full md:w-auto rounded-xl border border-white/15 bg-[#0b1120]/70 p-3.5 sm:p-4 backdrop-blur-sm md:min-w-[270px]">
+                  {currentUser && (
                     <div className="space-y-3">
                       <div className="flex items-center gap-3">
-                        <Avatar
+                        <PlayerAvatar
                           name={currentUser.name}
+                          photoURL={currentUser.photoURL}
                           hue={currentUser.avatarHue}
-                          isGuest={currentUser.isGuest}
                           size="lg"
                         />
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-bold text-white">{currentUser.name}</div>
-                          <div
-                            className={`text-xs font-semibold truncate ${
-                              currentUser.isGuest ? 'text-slate-400' : 'text-emerald-400'
-                            }`}
-                          >
-                            {currentUser.isGuest
-                              ? 'Guest · Unranked session'
-                              : currentUserRank && currentUserRank.rank !== null
-                                ? `Rank #${currentUserRank.rank} · ${currentUserRank.points} pts`
-                                : currentUserRank
-                                  ? `— · ${currentUserRank.points} pts`
-                                  : 'Ranked Club Member'}
+                          {currentUser.bio && (
+                            <div className="truncate text-[11px] text-slate-300">{currentUser.bio}</div>
+                          )}
+                          <div className="text-xs font-semibold truncate text-emerald-400">
+                            {currentUserRank && currentUserRank.rank !== null
+                              ? `Rank #${currentUserRank.rank} · ${currentUserRank.points} pts`
+                              : currentUserRank
+                                ? `Unranked · ${currentUserRank.points} pts`
+                                : 'Verified Club Member'}
                           </div>
                         </div>
                       </div>
                       <div className="flex gap-2">
                         <button
                           type="button"
-                          onClick={() => setShowAuthModal(true)}
-                          className="flex-1 rounded-lg border border-slate-600/80 bg-slate-800/80 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-colors"
+                          onClick={() => openProfileModal('edit')}
+                          className="flex-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
                         >
-                          Switch Profile
+                          Edit Profile
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openProfileModal('stats')}
+                          className="rounded-lg border border-slate-600/80 bg-slate-800/80 px-3 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-colors"
+                          title="Stats & History"
+                        >
+                          Stats
                         </button>
                         <button
                           type="button"
                           onClick={handleSignOut}
-                          className="rounded-lg border border-slate-600/80 bg-slate-800/80 px-3 py-2 text-xs font-semibold text-slate-300 hover:border-rose-500/60 hover:text-rose-300 transition-colors"
+                          className="rounded-lg border border-slate-600/80 bg-slate-800/80 px-2.5 py-2 text-xs font-semibold text-slate-300 hover:border-rose-500/60 hover:text-rose-300 transition-colors"
                           title="Sign out"
                         >
                           <LogOut className="h-3.5 w-3.5" />
                         </button>
                       </div>
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="text-xs font-bold uppercase tracking-wider text-gold">Player Sign-In</div>
-                      <p className="text-xs text-slate-300">
-                        Sign in to rank on the Public Leaderboard, or continue as Guest.
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setShowAuthModal(true)}
-                        className="w-full rounded-xl bg-gold px-4 py-2.5 text-sm font-extrabold text-slate-950 hover:bg-gold-bright transition-colors"
-                      >
-                        Sign In / Pick Profile
-                      </button>
                     </div>
                   )}
                 </div>
@@ -2564,34 +3797,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Inline Login Card (when signed out and saved profiles exist) */}
-            {!currentUser && profiles.length > 0 && (
-              <section className="rounded-2xl border border-club-border bg-club-surface p-5 sm:p-6 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h2 className="font-display text-xl font-bold text-white">Quick Club Sign-In</h2>
-                    <p className="text-xs text-slate-400">
-                      Pick a club profile to track your points &amp; highest break on the Public Leaderboard.
-                    </p>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2.5">
-                  {profiles.slice(0, 6).map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => handleQuickSelectProfile(p)}
-                      className="flex flex-col items-center gap-2 rounded-xl border border-club-border bg-club-card p-3 hover:border-emerald-500/60 transition-all active:scale-95"
-                    >
-                      <Avatar name={p.name} hue={p.avatarHue} />
-                      <span className="truncate w-full text-center text-xs font-semibold text-slate-200">
-                        {p.name.split(' ')[0]}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            )}
           </div>
         )}
 
@@ -2777,8 +3982,13 @@ export default function App() {
                                       {teamKey}
                                       {idx + 1}
                                     </span>
-                                    <Avatar
+                                    <PlayerAvatar
                                       name={player.name}
+                                      photoURL={
+                                        !player.isGuest
+                                          ? profilesMap[player.id]?.photoURL ?? player.photoURL
+                                          : null
+                                      }
                                       hue={player.avatarHue}
                                       isGuest={player.isGuest}
                                       size="sm"
@@ -3034,8 +4244,13 @@ export default function App() {
                   {/* Gold "On Strike" Turn Rotation Banner */}
                   <div className="animate-strike-pulse rounded-xl border border-gold/65 bg-gradient-to-r from-amber-500/20 via-gold/15 to-amber-500/10 p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
                     <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                      <Avatar
+                      <PlayerAvatar
                         name={activePlayer?.name || activeTurnSlot?.label || '?'}
+                        photoURL={
+                          activePlayer && !activePlayer.isGuest
+                            ? profilesMap[activePlayer.id]?.photoURL ?? activePlayer.photoURL
+                            : null
+                        }
                         hue={activePlayer?.avatarHue || 'amber'}
                         isGuest={activePlayer?.isGuest}
                       />
@@ -3206,22 +4421,68 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Award Frame Quick Controls */}
-                      <div className="pt-3 border-t border-club-border grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleAwardSnookerFrame('A')}
-                          className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 py-2.5 px-3 text-xs font-bold text-emerald-200 hover:bg-emerald-500/20 transition-colors truncate"
-                        >
-                          Award Frame: {activeMatch.teams.A.name}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleAwardSnookerFrame('B')}
-                          className="rounded-xl border border-sky-500/40 bg-sky-500/10 py-2.5 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/20 transition-colors truncate"
-                        >
-                          Award Frame: {activeMatch.teams.B.name}
-                        </button>
+                      {/* Award Frame & Finish Match Controls */}
+                      <div className="pt-3 border-t border-club-border space-y-2.5">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            disabled={activeMatch.matchFinished}
+                            onClick={() => handleAwardSnookerFrame('A')}
+                            className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 py-2.5 px-3 text-xs font-bold text-emerald-200 hover:bg-emerald-500/20 transition-colors truncate disabled:opacity-40"
+                          >
+                            Award Frame: {activeMatch.teams.A.name}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={activeMatch.matchFinished}
+                            onClick={() => handleAwardSnookerFrame('B')}
+                            className="rounded-xl border border-sky-500/40 bg-sky-500/10 py-2.5 px-3 text-xs font-bold text-sky-200 hover:bg-sky-500/20 transition-colors truncate disabled:opacity-40"
+                          >
+                            Award Frame: {activeMatch.teams.B.name}
+                          </button>
+                        </div>
+
+                        {activeMatch.matchFinished ? (
+                          <div className="rounded-xl border border-gold bg-gold/15 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <Crown className="h-5 w-5 text-gold shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-[10px] font-black uppercase tracking-widest text-gold">
+                                  Match Official · +{MATCH_WIN_POINTS} Rank Pts
+                                </div>
+                                <div className="text-sm font-extrabold text-white truncate">
+                                  {activeMatch.teams[activeMatch.matchWinner].name} Wins!
+                                </div>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleRematch}
+                              className="rounded-xl bg-gold px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-gold-bright transition-colors shrink-0"
+                            >
+                              Start Rematch
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleFinishMatch('A')}
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/50 py-2.5 px-3 text-xs font-extrabold text-emerald-200 hover:bg-emerald-500/30 transition-colors truncate"
+                            >
+                              <Trophy className="h-3.5 w-3.5 shrink-0 text-gold" />
+                              <span className="truncate">Finish: {activeMatch.teams.A.name} (+{MATCH_WIN_POINTS})</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleFinishMatch('B')}
+                              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-sky-500/20 border border-sky-400/50 py-2.5 px-3 text-xs font-extrabold text-sky-200 hover:bg-sky-500/30 transition-colors truncate"
+                            >
+                              <Trophy className="h-3.5 w-3.5 shrink-0 text-gold" />
+                              <span className="truncate">Finish: {activeMatch.teams.B.name} (+{MATCH_WIN_POINTS})</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     </section>
                   </div>
@@ -3292,27 +4553,53 @@ export default function App() {
                     {/* Rack / Match Winner Banner */}
                     {activeMatch.rackWinner && (
                       <div className="rounded-2xl border border-gold bg-gold/15 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div className="flex items-center gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
                           <Crown className="h-7 w-7 text-gold shrink-0" />
-                          <div>
+                          <div className="min-w-0">
                             <div className="text-xs font-black uppercase tracking-widest text-gold">
-                              {matchRaceWinner ? 'Match Winner!' : `Rack #${activeMatch.frameNumber} Winner`}
+                              {activeMatch.matchFinished
+                                ? `Match Official · +${MATCH_WIN_POINTS} Rank Pts Awarded`
+                                : matchRaceWinner
+                                  ? 'Match Winner Ready!'
+                                  : `Rack #${activeMatch.frameNumber} Winner`}
                             </div>
-                            <div className="font-display text-2xl font-extrabold text-white">
-                              {activeMatch.teams[activeMatch.rackWinner].name}{' '}
+                            <div className="font-display text-2xl font-extrabold text-white truncate">
+                              {activeMatch.teams[activeMatch.matchWinner || activeMatch.rackWinner].name}{' '}
                               <span className="text-sm font-medium text-amber-200">
                                 ({activeMatch.rackWinReason === 'scratch' ? 'via 8-Ball Scratch' : 'via 8-Ball Win'})
                               </span>
                             </div>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={handleNewFrame}
-                          className="rounded-xl bg-gold px-5 py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
-                        >
-                          Start Rack #{activeMatch.frameNumber + 1}
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {!activeMatch.matchFinished && (
+                            <button
+                              type="button"
+                              onClick={() => handleFinishMatch(matchRaceWinner || activeMatch.rackWinner)}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-emerald-400 active:scale-95 transition-all"
+                            >
+                              <Trophy className="h-4 w-4" />
+                              Finish Match (+{MATCH_WIN_POINTS} pts)
+                            </button>
+                          )}
+                          {activeMatch.matchFinished ? (
+                            <button
+                              type="button"
+                              onClick={handleRematch}
+                              className="rounded-xl bg-gold px-4 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
+                            >
+                              Start Rematch
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={handleNewFrame}
+                              className="rounded-xl bg-gold px-4 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
+                            >
+                              Start Rack #{activeMatch.frameNumber + 1}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
 
@@ -3545,7 +4832,7 @@ export default function App() {
                     )}
                   </h1>
                   <p className="mt-1 text-xs text-emerald-100/80">
-                    Every legal pot updates your ranking live. Guest players remain unranked.
+                    Ranked by match wins (+{MATCH_WIN_POINTS} pts per official match win), win %, high break &amp; potted balls.
                   </p>
                 </div>
 
@@ -3590,7 +4877,7 @@ export default function App() {
                     return (
                       <div key={row.playerId} className={`rounded-2xl border p-4 ${medalColor} flex items-center gap-3`}>
                         <div
-                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-display text-2xl font-extrabold ${
+                          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl font-display text-xl font-extrabold ${
                             isFirst
                               ? 'bg-gold text-slate-950'
                               : row.rank === 2
@@ -3598,8 +4885,14 @@ export default function App() {
                                 : 'bg-amber-700 text-white'
                           }`}
                         >
-                          {isFirst ? <Crown className="h-6 w-6" /> : `#${row.rank}`}
+                          {isFirst ? <Crown className="h-5 w-5" /> : `#${row.rank}`}
                         </div>
+                        <PlayerAvatar
+                          name={row.name}
+                          photoURL={row.photoURL}
+                          hue={profilesMap[row.playerId]?.avatarHue || pickHue(row.name)}
+                          size="md"
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="truncate font-bold text-white">{row.name}</span>
@@ -3613,7 +4906,7 @@ export default function App() {
                             <span className={isFirst ? 'text-gold font-bold' : 'text-emerald-300 font-bold'}>
                               {row.points} pts
                             </span>{' '}
-                            · {row.ballsPotted} potted
+                            · {row.wins}W/{row.matchesPlayed}M ({row.winRate}%)
                           </div>
                         </div>
                       </div>
@@ -3633,18 +4926,8 @@ export default function App() {
                   <p className="mx-auto max-w-sm text-sm text-slate-400">
                     {seasonView === 'previous'
                       ? `No ranked stats were recorded during ${previousSeason.label}.`
-                      : 'Sign in with a player name and pot balls in a live match to appear on this season leaderboard. Guests stay unranked.'}
+                      : `Finish a live match to earn +${MATCH_WIN_POINTS} rank pts for winning and appear on this season leaderboard.`}
                   </p>
-                  {seasonView === 'current' && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAuthModal(true)}
-                      className="inline-flex items-center gap-2 rounded-xl bg-felt-bright px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
-                    >
-                      <User className="h-4 w-4" />
-                      Sign In / Add Player
-                    </button>
-                  )}
                 </div>
               ) : (
                 <>
@@ -3676,7 +4959,12 @@ export default function App() {
                           >
                             {row.displayRank}
                           </span>
-                          <Avatar name={row.name} hue={pickHue(row.name)} size="sm" />
+                          <PlayerAvatar
+                            name={row.name}
+                            photoURL={row.photoURL}
+                            hue={profilesMap[row.playerId]?.avatarHue || pickHue(row.name)}
+                            size="sm"
+                          />
                           <div className="min-w-0">
                             <div className="font-bold text-sm text-white flex items-center gap-1.5 flex-wrap">
                               <span className="truncate">{row.name}</span>
@@ -3706,25 +4994,39 @@ export default function App() {
                           </div>
                         </div>
                       </div>
-                      <div className="grid grid-cols-3 gap-2 rounded-lg bg-[#0b1120]/65 px-2.5 py-1.5 text-center text-[11px]">
+                      <div className="grid grid-cols-4 gap-1.5 rounded-lg bg-[#0b1120]/65 px-2 py-1.5 text-center text-[11px]">
                         <div>
-                          <div className="text-[10px] uppercase text-slate-400">Potted</div>
-                          <div className="font-mono font-bold text-slate-200 tabular-nums">{row.ballsPotted}</div>
-                        </div>
-                        <div>
-                          <div className="text-[10px] uppercase text-slate-400">High Break</div>
-                          <div className="font-mono font-bold text-emerald-300 tabular-nums">
-                            {rankFilter === 'eightball' ? '—' : row.highestBreak}
+                          <div className="text-[9px] uppercase text-slate-400">W/M</div>
+                          <div className="font-mono font-bold text-slate-200 tabular-nums">
+                            {row.wins}/{row.matchesPlayed}
                           </div>
                         </div>
                         <div>
-                          <div className="text-[10px] uppercase text-slate-400">Strikes</div>
+                          <div className="text-[9px] uppercase text-slate-400">Win%</div>
+                          <div className="font-mono font-bold text-gold tabular-nums">
+                            {row.winRate}%
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] uppercase text-slate-400">Potted</div>
+                          <div className="font-mono font-bold text-slate-200 tabular-nums">{row.ballsPotted}</div>
+                        </div>
+                        <div>
+                          <div className="text-[9px] uppercase text-slate-400">
+                            {rankFilter === 'eightball' ? 'Strikes' : 'HB'}
+                          </div>
                           <div
                             className={`font-mono font-bold tabular-nums ${
-                              row.strikes >= 3 ? 'text-rose-400' : row.strikes > 0 ? 'text-amber-300' : 'text-slate-500'
+                              rankFilter === 'eightball'
+                                ? row.strikes >= 3
+                                  ? 'text-rose-400'
+                                  : row.strikes > 0
+                                    ? 'text-amber-300'
+                                    : 'text-slate-500'
+                                : 'text-emerald-300'
                             }`}
                           >
-                            {row.strikes}
+                            {rankFilter === 'eightball' ? row.strikes : row.highestBreak}
                           </div>
                         </div>
                       </div>
@@ -3735,12 +5037,14 @@ export default function App() {
 
               {/* Desktop / Tablet Table (>= 640px) */}
               <div className="hidden sm:block overflow-x-auto">
-                <table className="w-full text-left border-collapse min-w-[540px]">
+                <table className="w-full text-left border-collapse min-w-[660px]">
                   <thead>
                     <tr className="border-b border-club-border bg-[#0b1120]/70 text-[11px] font-bold uppercase tracking-wider text-slate-400">
                       <th className="py-3.5 pl-4 pr-2 w-16">Rank</th>
                       <th className="py-3.5 px-3">Player</th>
                       <th className="py-3.5 px-3 text-right">Points</th>
+                      <th className="py-3.5 px-3 text-right">W / M</th>
+                      <th className="py-3.5 px-3 text-right">Win %</th>
                       <th className="py-3.5 px-3 text-right">Balls Potted</th>
                       <th className="py-3.5 px-3 text-right">High Break</th>
                       <th className="py-3.5 pl-3 pr-4 text-right">Strikes</th>
@@ -3779,7 +5083,12 @@ export default function App() {
                           </td>
                           <td className="py-3.5 px-3">
                             <div className="flex items-center gap-2.5">
-                              <Avatar name={row.name} hue={pickHue(row.name)} size="sm" />
+                              <PlayerAvatar
+                                name={row.name}
+                                photoURL={row.photoURL}
+                                hue={profilesMap[row.playerId]?.avatarHue || pickHue(row.name)}
+                                size="sm"
+                              />
                               <div className="min-w-0">
                                 <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
                                   <span className="truncate">{row.name}</span>
@@ -3799,6 +5108,12 @@ export default function App() {
                           </td>
                           <td className={`py-3.5 px-3 text-right font-mono text-base font-extrabold tabular-nums ${row.rank === 1 ? 'text-gold' : 'text-white'}`}>
                             {row.points}
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-mono text-sm text-slate-200 tabular-nums">
+                            {row.wins}/{row.matchesPlayed}
+                          </td>
+                          <td className="py-3.5 px-3 text-right font-mono text-sm font-bold text-gold tabular-nums">
+                            {row.winRate}%
                           </td>
                           <td className="py-3.5 px-3 text-right font-mono text-sm text-slate-300 tabular-nums">
                             {row.ballsPotted}
@@ -3831,7 +5146,7 @@ export default function App() {
               {/* Footer Scoring Rules Disclaimer */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-club-border bg-[#0b1120]/60 px-4 py-3 text-xs text-slate-400">
                 <span>
-                  Snooker: exact ball value (+1 to +7) &amp; highest break · 8-Ball: +1 object ball, +5 8-ball win.
+                  Match-Win Ranking: +{MATCH_WIN_POINTS} pts per official match win · Pots &amp; breaks tracked live during play.
                 </span>
                 <span className="font-mono text-[11px] text-emerald-300/80">
                   Auto-resets monthly on the 25th
@@ -3871,24 +5186,7 @@ export default function App() {
             </section>
 
             {/* User Clan Section */}
-            {!currentUser || currentUser.isGuest ? (
-              <section className="rounded-2xl border border-club-border bg-club-surface p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <h2 className="font-display text-2xl font-bold text-white">Sign In to Join a Clan</h2>
-                  <p className="text-xs sm:text-sm text-slate-400">
-                    Guest players can browse the Clan Leaderboard below. Sign in with Google or a ranked profile to create or join a clan.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAuthModal(true)}
-                  className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-gold px-5 py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
-                >
-                  <User className="h-4 w-4" />
-                  Sign In
-                </button>
-              </section>
-            ) : myClan ? (
+            {myClan ? (
               <section className="rounded-2xl border border-gold/45 bg-club-surface p-4 sm:p-6 shadow-xl space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5 min-w-0">
@@ -3900,7 +5198,7 @@ export default function App() {
                         <span className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">
                           My Clan
                         </span>
-                        {myClan.ownerId === currentUser.id && (
+                        {myClan.ownerId === currentUser?.id && (
                           <span className="inline-flex items-center gap-1 rounded bg-gold/15 px-1.5 py-0.5 text-[10px] font-bold text-gold">
                             <Crown className="h-3 w-3" /> Owner
                           </span>
@@ -3941,17 +5239,28 @@ export default function App() {
                 <div className="pt-3 border-t border-club-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="flex flex-wrap items-center gap-1.5">
                     {myClan.memberIds.map((mid) => {
+                      const memberProfile = profilesMap[mid];
                       const memberName =
+                        memberProfile?.name ||
                         leaderboard[mid]?.name ||
-                        profiles.find((p) => p.id === mid)?.name ||
-                        (mid === currentUser.id ? currentUser.name : 'Member');
+                        (mid === currentUser?.id ? currentUser.name : 'Member');
+                      const memberPhoto =
+                        memberProfile?.photoURL ??
+                        leaderboard[mid]?.photoURL ??
+                        (mid === currentUser?.id ? currentUser?.photoURL : null);
                       return (
                         <span
                           key={mid}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-club-border bg-club-card px-2.5 py-1 text-xs font-semibold text-slate-200"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-club-border bg-club-card pl-1.5 pr-2.5 py-1 text-xs font-semibold text-slate-200"
                         >
-                          {mid === myClan.ownerId && <Crown className="h-3 w-3 text-gold" />}
-                          <span>{memberName}</span>
+                          <PlayerAvatar
+                            name={memberName}
+                            photoURL={memberPhoto}
+                            hue={memberProfile?.avatarHue || pickHue(memberName)}
+                            size="xs"
+                          />
+                          {mid === myClan.ownerId && <Crown className="h-3 w-3 text-gold shrink-0" />}
+                          <span className="truncate max-w-[140px]">{memberName}</span>
                         </span>
                       );
                     })}
@@ -4305,141 +5614,497 @@ export default function App() {
         </div>
       </nav>
 
-      {/* ======================== MODAL: PLAYER SIGN-IN ======================== */}
-      {showAuthModal && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4 backdrop-blur-sm">
-          <div className="w-full sm:max-w-md rounded-t-3xl sm:rounded-2xl border border-club-border bg-club-surface p-5 sm:p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="font-display text-2xl font-bold text-white">Player Sign-In</h2>
-                <p className="text-xs text-slate-400">
-                  Profiles &amp; rankings sync live with Firebase Firestore.
-                </p>
+      {/* ======================== MODAL: PROFILE, STATS & SETTINGS ======================== */}
+      {showProfileModal && currentUser && (
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-sm">
+          <div className="w-full sm:max-w-lg rounded-t-3xl sm:rounded-2xl border border-club-border bg-club-surface shadow-2xl flex flex-col max-h-[92vh] overflow-hidden min-w-0">
+            {/* Modal Header */}
+            <div className="flex items-center justify-between gap-3 border-b border-club-border bg-[#0b1120]/70 px-4 sm:px-5 py-3.5 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <PlayerAvatar
+                  name={currentUser.name}
+                  photoURL={currentUser.photoURL}
+                  hue={currentUser.avatarHue}
+                  size="md"
+                />
+                <div className="min-w-0">
+                  <div className="truncate font-display text-xl font-bold text-white leading-tight">
+                    {currentUser.name}
+                  </div>
+                  <div className="truncate text-[11px] font-medium text-emerald-400">
+                    {currentUser.bio || (firebaseUser?.email ? firebaseUser.email : 'Verified Member')}
+                  </div>
+                </div>
               </div>
               <button
                 type="button"
-                onClick={() => setShowAuthModal(false)}
-                className="rounded-lg border border-club-border p-2 text-slate-400 hover:text-white"
+                onClick={() => setShowProfileModal(false)}
+                aria-label="Close profile modal"
+                className="shrink-0 rounded-lg border border-club-border p-2 text-slate-400 hover:text-white hover:border-slate-500 transition-colors"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            {/* Continue with Google */}
-            <div className="space-y-3">
-              <button
-                type="button"
-                onClick={handleGoogleSignIn}
-                className="w-full flex items-center justify-center gap-2.5 rounded-xl border border-club-border bg-club-card px-4 py-2.5 text-sm font-bold text-white hover:border-gold/60 hover:bg-club-elevated active:scale-[0.99] transition-all"
-              >
-                <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-                  <path
-                    fill="#4285F4"
-                    d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"
-                  />
-                  <path
-                    fill="#EA4335"
-                    d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"
-                  />
-                </svg>
-                <span>Continue with Google</span>
-              </button>
-              <div className="flex items-center gap-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                <span className="h-px flex-1 bg-club-border" />
-                <span>or</span>
-                <span className="h-px flex-1 bg-club-border" />
-              </div>
+            {/* Section Tabs (fits cleanly at 360px) */}
+            <div className="grid grid-cols-4 gap-1 border-b border-club-border bg-[#0b1120]/50 p-1.5 shrink-0">
+              {[
+                { id: 'edit', label: 'Edit', icon: User },
+                { id: 'stats', label: 'Stats', icon: Trophy },
+                { id: 'history', label: 'History', icon: History },
+                { id: 'settings', label: 'Settings', icon: Sparkles },
+              ].map((s) => {
+                const Icon = s.icon;
+                const active = profileSection === s.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setProfileSection(s.id)}
+                    className={`flex items-center justify-center gap-1 rounded-lg py-2 px-1 text-[11px] sm:text-xs font-bold transition-all min-w-0 ${
+                      active
+                        ? 'bg-felt text-white ring-1 ring-emerald-400/40'
+                        : 'text-slate-400 hover:bg-club-card hover:text-white'
+                    }`}
+                  >
+                    <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? 'text-gold' : ''}`} />
+                    <span className="truncate">{s.label}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            {/* Sign in by name */}
-            <form onSubmit={handleSignInByName} className="space-y-2">
-              <label className="text-xs font-bold uppercase tracking-wider text-emerald-400">
-                Sign In / Create Ranked Profile
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={loginName}
-                  onChange={(e) => setLoginName(e.target.value)}
-                  placeholder="Enter your name"
-                  className="flex-1 min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  className="rounded-xl bg-felt-bright px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
-                >
-                  Go
-                </button>
-              </div>
-            </form>
+            {/* Scrollable Body */}
+            <div className="overflow-y-auto overflow-x-hidden p-4 sm:p-5 space-y-4 flex-1 min-w-0">
+              {/* -------- EDIT PROFILE -------- */}
+              {profileSection === 'edit' && (
+                <form onSubmit={handleSaveProfile} className="space-y-4">
+                  {/* Profile Photo Upload */}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-3.5 rounded-xl border border-club-border bg-club-card p-3.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <PlayerAvatar
+                        name={editDisplayName || currentUser.name}
+                        photoURL={editPhotoURL}
+                        hue={currentUser.avatarHue}
+                        size="xl"
+                      />
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-xs font-bold uppercase tracking-wider text-white">
+                          Profile Photo
+                        </div>
+                        <p className="text-[11px] text-slate-400 leading-snug">
+                          Square 160×160 JPEG compressed on-device. Zero extra storage setup.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        ref={photoInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handlePhotoFileChange}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={compressingPhoto}
+                        onClick={() => photoInputRef.current?.click()}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-felt-bright px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors disabled:opacity-60"
+                      >
+                        <Camera className="h-3.5 w-3.5" />
+                        <span>{compressingPhoto ? 'Compressing...' : 'Change Photo'}</span>
+                      </button>
+                      {(editPhotoURL || currentUser.googlePhotoURL) && (
+                        <button
+                          type="button"
+                          disabled={compressingPhoto || !editPhotoURL}
+                          onClick={handleRemovePhoto}
+                          className="rounded-xl border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-bold text-slate-200 hover:border-rose-500/60 hover:text-rose-300 transition-colors disabled:opacity-40"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </div>
+                  </div>
 
-            {/* Quick-Select Club Profiles */}
-            {profiles.length > 0 && (
-              <div className="space-y-2">
-                <div className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                  Quick-Select Club Profiles
+                  {/* Display Name */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
+                        Display Name
+                      </label>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {editDisplayName.trim().length}/20
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={20}
+                      minLength={2}
+                      required
+                      value={editDisplayName}
+                      onChange={(e) => setEditDisplayName(e.target.value)}
+                      placeholder="Your club display name"
+                      className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Short Bio / Club Title */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Bio / Club Title (optional)
+                      </label>
+                      <span className="font-mono text-[10px] text-slate-500">
+                        {editBio.length}/48
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      maxLength={48}
+                      value={editBio}
+                      onChange={(e) => setEditBio(e.target.value)}
+                      placeholder='e.g. "8-Ball Specialist" or "Century Hunter"'
+                      className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Preferred Game Mode */}
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                      Preferred Game Mode
+                    </label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { id: 'snooker', label: 'Snooker' },
+                        { id: 'eightball', label: '8-Ball' },
+                        { id: 'both', label: 'Both' },
+                      ].map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setEditPreferredMode(m.id)}
+                          className={`rounded-xl border py-2.5 text-xs font-bold transition-all ${
+                            editPreferredMode === m.id
+                              ? 'border-gold bg-gold/15 text-gold'
+                              : 'border-club-border bg-club-card text-slate-300 hover:border-slate-500'
+                          }`}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={savingProfile || compressingPhoto}
+                    className="w-full rounded-xl bg-gold py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-[0.99] transition-all shadow-lg disabled:opacity-60"
+                  >
+                    {savingProfile ? 'Saving Profile...' : 'Save Profile Changes'}
+                  </button>
+                </form>
+              )}
+
+              {/* -------- READ-ONLY STATS -------- */}
+              {profileSection === 'stats' && (() => {
+                const stats = statsScope === 'career' ? userCareerStats : userSeasonStats;
+                return (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <div className="text-xs font-bold uppercase tracking-wider text-gold">
+                          Verified Stats (Read-Only)
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          Points (+{MATCH_WIN_POINTS}) are awarded only on official match wins.
+                        </p>
+                      </div>
+                      <div className="inline-flex rounded-lg border border-club-border bg-[#0b1120] p-0.5">
+                        {[
+                          { id: 'season', label: 'Season' },
+                          { id: 'career', label: 'Career' },
+                        ].map((sc) => (
+                          <button
+                            key={sc.id}
+                            type="button"
+                            onClick={() => setStatsScope(sc.id)}
+                            className={`rounded-md px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                              statsScope === sc.id
+                                ? 'bg-gold text-slate-950'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {sc.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                      <div className="rounded-xl border border-gold/40 bg-gold/10 p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-gold">Points</div>
+                        <div className="mt-1 font-display text-2xl font-extrabold text-white tabular-nums">
+                          {stats.points}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-slate-400">Matches</div>
+                        <div className="mt-1 font-display text-2xl font-extrabold text-white tabular-nums">
+                          {stats.matches}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-emerald-300">Wins</div>
+                        <div className="mt-1 font-display text-2xl font-extrabold text-emerald-300 tabular-nums">
+                          {stats.wins}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-slate-400">Win %</div>
+                        <div className="mt-1 font-display text-2xl font-extrabold text-gold tabular-nums">
+                          {stats.winRate}%
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-slate-400">Balls Potted</div>
+                        <div className="mt-1 font-mono text-lg font-extrabold text-white tabular-nums">
+                          {stats.ballsPotted}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-slate-400">High Break</div>
+                        <div className="mt-1 font-mono text-lg font-extrabold text-emerald-300 tabular-nums">
+                          {stats.highestBreak}
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-club-border bg-club-card p-3 text-center">
+                        <div className="text-[10px] font-bold uppercase text-slate-400">Strikes</div>
+                        <div
+                          className={`mt-1 font-mono text-lg font-extrabold tabular-nums ${
+                            stats.strikes >= 3
+                              ? 'text-rose-400'
+                              : stats.strikes > 0
+                                ? 'text-amber-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          {stats.strikes}
+                        </div>
+                      </div>
+                    </div>
+
+                    {statsScope === 'season' && (
+                      <div className="rounded-xl border border-club-border bg-[#0b1120]/70 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-400">Active Season</span>
+                        <span className="font-mono font-bold text-emerald-300">
+                          {currentSeason.label} ({currentSeason.daysLeft}d left)
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* -------- READ-ONLY PLAY HISTORY TIMELINE -------- */}
+              {profileSection === 'history' && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold uppercase tracking-wider text-gold">
+                      Play History (Last 20 Matches)
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-400">Immutable Record</span>
+                  </div>
+
+                  {matchHistory.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-club-border bg-[#0b1120]/50 p-6 text-center space-y-2">
+                      <History className="mx-auto h-8 w-8 text-slate-600" />
+                      <div className="text-sm font-bold text-white">No Completed Matches Yet</div>
+                      <p className="text-xs text-slate-400 leading-snug">
+                        Tap <strong className="text-slate-200">Finish Match</strong> at the end of a game to record the result and earn +{MATCH_WIN_POINTS} rank pts for winning.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {matchHistory.slice(0, 20).map((m) => {
+                        const inA = (m.participants?.A || []).some((p) => p.id === currentUser.id);
+                        const myTeam = inA ? 'A' : 'B';
+                        const oppTeam = inA ? 'B' : 'A';
+                        const isWin = m.winnerTeam === myTeam;
+                        const opponents = (m.participants?.[oppTeam] || [])
+                          .map((p) => p.name)
+                          .join(', ');
+                        const myStats = m.playerStats?.[currentUser.id] || {};
+                        const dateStr = m.completedAt
+                          ? new Date(m.completedAt).toLocaleDateString(undefined, {
+                              month: 'short',
+                              day: 'numeric',
+                            })
+                          : '';
+                        return (
+                          <div
+                            key={m.id}
+                            className={`rounded-xl border p-3 space-y-2 ${
+                              isWin
+                                ? 'border-emerald-500/40 bg-emerald-500/[0.07]'
+                                : 'border-rose-500/35 bg-rose-500/[0.05]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-extrabold uppercase ${
+                                      isWin
+                                        ? 'bg-emerald-500/25 text-emerald-300'
+                                        : 'bg-rose-500/25 text-rose-300'
+                                    }`}
+                                  >
+                                    {isWin ? 'WIN' : 'LOSS'}
+                                  </span>
+                                  <span className="text-xs font-bold text-white">
+                                    {m.gameType === 'snooker' ? 'Snooker' : '8-Ball'} · {m.format}
+                                  </span>
+                                  {m.seasonLabel && (
+                                    <span className="rounded border border-club-border bg-[#0b1120] px-1.5 py-0.5 font-mono text-[9px] text-slate-400">
+                                      {m.seasonLabel}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-300 break-words">
+                                  vs {opponents || m[`team${oppTeam}Name`] || 'Opponents'}
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="font-mono text-sm font-extrabold text-white tabular-nums">
+                                  {m.scoreA}–{m.scoreB}
+                                </div>
+                                <div className="text-[10px] text-slate-400">{dateStr}</div>
+                              </div>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400 pt-1.5 border-t border-white/5 flex-wrap">
+                              <span>
+                                {isWin ? `+${m.pointsAwarded || MATCH_WIN_POINTS} pts` : '+0 pts'}
+                              </span>
+                              <span>
+                                {myStats.ballsPotted || 0} potted
+                                {m.gameType === 'snooker' && myStats.highestBreak
+                                  ? ` · HB ${myStats.highestBreak}`
+                                  : ''}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {profiles.map((p) => (
+              )}
+
+              {/* -------- SETTINGS & ACCOUNT CONTROLS -------- */}
+              {profileSection === 'settings' && (
+                <div className="space-y-3.5">
+                  {/* Haptics Toggle */}
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-club-border bg-club-card p-3.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-300">
+                        <Vibrate className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-white">Haptic Feedback</div>
+                        <div className="text-[11px] text-slate-400 leading-snug">
+                          Subtle phone vibration on pots, fouls, and strikes.
+                        </div>
+                      </div>
+                    </div>
                     <button
-                      key={p.id}
                       type="button"
-                      onClick={() => handleQuickSelectProfile(p)}
-                      className={`flex items-center gap-2.5 rounded-xl border p-2.5 text-left transition-colors ${
-                        currentUser?.id === p.id
-                          ? 'border-gold bg-gold/10'
-                          : 'border-club-border bg-club-card hover:border-emerald-500/50'
+                      role="switch"
+                      aria-checked={Boolean(settings.hapticsEnabled)}
+                      onClick={() =>
+                        setSettings((prev) => ({ ...prev, hapticsEnabled: !prev.hapticsEnabled }))
+                      }
+                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                        settings.hapticsEnabled ? 'bg-emerald-500' : 'bg-slate-700'
                       }`}
                     >
-                      <Avatar name={p.name} hue={p.avatarHue} size="sm" />
-                      <span className="truncate text-xs font-bold text-white">{p.name}</span>
+                      <span
+                        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                          settings.hapticsEnabled ? 'left-5' : 'left-0.5'
+                        }`}
+                      />
                     </button>
-                  ))}
+                  </div>
+
+                  {/* Keep Screen Awake Toggle (Wake Lock API) */}
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-club-border bg-club-card p-3.5">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-gold/15 text-gold">
+                        <Sun className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-sm font-bold text-white">Keep Screen Awake</span>
+                          {settings.keepAwake && wakeLockActive && (
+                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-300">
+                              Active
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 leading-snug">
+                          Prevents your phone from sleeping beside the table.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(settings.keepAwake)}
+                      onClick={() =>
+                        setSettings((prev) => ({ ...prev, keepAwake: !prev.keepAwake }))
+                      }
+                      className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
+                        settings.keepAwake ? 'bg-gold' : 'bg-slate-700'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                          settings.keepAwake ? 'left-5' : 'left-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* Linked Email Badge */}
+                  <div className="rounded-xl border border-club-border bg-[#0b1120]/80 p-3.5 space-y-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Linked Account
+                    </div>
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <span className="truncate font-mono text-xs font-semibold text-white">
+                        {firebaseUser?.email || currentUser.email || 'Verified account'}
+                      </span>
+                      <span className="shrink-0 inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                        <Check className="h-3 w-3" /> Verified
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Sign Out */}
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/45 bg-rose-500/10 py-3 text-sm font-bold text-rose-300 hover:bg-rose-500/20 transition-colors"
+                  >
+                    <LogOut className="h-4 w-4" />
+                    <span>Sign Out</span>
+                  </button>
                 </div>
-              </div>
-            )}
-
-            {/* Continue as Guest */}
-            <div className="pt-3 border-t border-club-border space-y-2">
-              <label className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Continue as Guest (Unranked)
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={guestLoginName}
-                  onChange={(e) => setGuestLoginName(e.target.value)}
-                  placeholder="Optional nickname"
-                  className="flex-1 min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-slate-500 focus:outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={handleContinueAsGuest}
-                  className="rounded-xl border border-slate-600 bg-slate-800 px-4 py-2.5 text-sm font-bold text-slate-200 hover:bg-slate-700 transition-colors"
-                >
-                  Guest
-                </button>
-              </div>
+              )}
             </div>
-
-            {currentUser && (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 py-2.5 text-xs font-bold text-rose-300 hover:bg-rose-500/20 transition-colors"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                Sign Out ({currentUser.name})
-              </button>
-            )}
           </div>
         </div>
       )}
@@ -4455,7 +6120,7 @@ export default function App() {
                   {editingSlot.index + 1}
                 </h2>
                 <p className="text-xs text-slate-400">
-                  {activeMatch.teams[editingSlot.team].name} — Add a ranked player or unranked guest.
+                  {activeMatch.teams[editingSlot.team].name} — Add a ranked club player or an unranked table nickname.
                 </p>
               </div>
               <button
@@ -4467,17 +6132,17 @@ export default function App() {
               </button>
             </div>
 
-            {/* Add Guest Nickname */}
+            {/* Add Unranked Nickname */}
             <div className="space-y-2">
               <label className="text-xs font-bold uppercase tracking-wider text-slate-400">
-                Add Guest Player (Unranked)
+                Add Table Nickname (Unranked)
               </label>
               <div className="flex gap-2">
                 <input
                   type="text"
                   value={guestSlotName}
                   onChange={(e) => setGuestSlotName(e.target.value)}
-                  placeholder={`Guest ${editingSlot.team}${editingSlot.index + 1}`}
+                  placeholder={`Player ${editingSlot.team}${editingSlot.index + 1}`}
                   className="flex-1 min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-slate-400 focus:outline-none"
                 />
                 <button
@@ -4497,7 +6162,7 @@ export default function App() {
               </div>
               {profiles.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-club-border bg-[#0b1120]/50 p-4 text-center text-xs text-slate-400">
-                  No saved club players yet. Add a guest above, or sign in with a player name first to create a ranked player.
+                  No club players synced yet. Add a nickname above or invite friends to sign in.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-2">
@@ -4508,14 +6173,21 @@ export default function App() {
                       onClick={() => handleAssignSlot(editingSlot.team, editingSlot.index, p)}
                       className="flex items-center justify-between gap-3 rounded-xl border border-club-border bg-club-card px-3 py-2.5 text-left hover:border-emerald-500/60 transition-colors"
                     >
-                      <div className="flex items-center gap-2.5">
-                        <Avatar name={p.name} hue={p.avatarHue} size="sm" />
-                        <div>
-                          <div className="text-sm font-bold text-white">{p.name}</div>
-                          <div className="text-[10px] font-semibold text-emerald-400">Club Ranked</div>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <PlayerAvatar
+                          name={p.name}
+                          photoURL={profilesMap[p.id]?.photoURL ?? p.photoURL}
+                          hue={p.avatarHue}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <div className="truncate text-sm font-bold text-white">{p.name}</div>
+                          <div className="text-[10px] font-semibold text-emerald-400">
+                            {p.bio || 'Club Ranked'}
+                          </div>
                         </div>
                       </div>
-                      <Plus className="h-4 w-4 text-emerald-400" />
+                      <Plus className="h-4 w-4 text-emerald-400 shrink-0" />
                     </button>
                   ))}
                 </div>

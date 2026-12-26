@@ -11,7 +11,13 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/@firebase/firestore') || id.includes('node_modules/firebase/firestore')) {
+          if (
+            id.includes('node_modules/@firebase/firestore/dist/index') ||
+            id.includes('node_modules/firebase/firestore')
+          ) {
+            return 'firebase-firestore-api';
+          }
+          if (id.includes('node_modules/@firebase/firestore')) {
             return 'firebase-firestore';
           }
           if (id.includes('node_modules/@firebase/auth') || id.includes('node_modules/firebase/auth')) {
