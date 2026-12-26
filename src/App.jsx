@@ -5689,51 +5689,73 @@ export default function App() {
               {/* -------- EDIT PROFILE -------- */}
               {profileSection === 'edit' && (
                 <form onSubmit={handleSaveProfile} className="space-y-4">
-                  {/* Profile Photo Upload */}
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-3.5 rounded-xl border border-club-border bg-club-card p-3.5">
-                    <div className="flex items-center gap-3 min-w-0">
+                  {/* Clickable Avatar + Live Profile Overview */}
+                  <div className="flex items-center gap-3.5 sm:gap-4 rounded-xl border border-club-border bg-club-card p-3.5 sm:p-4 min-w-0">
+                    <label
+                      htmlFor="profile-avatar-upload"
+                      className={`group relative shrink-0 rounded-full focus-within:ring-2 focus-within:ring-gold/70 ${
+                        compressingPhoto ? 'pointer-events-none opacity-80' : 'cursor-pointer'
+                      }`}
+                      title="Tap to change profile photo"
+                      aria-label="Change profile photo"
+                    >
+                      <input
+                        id="profile-avatar-upload"
+                        ref={photoInputRef}
+                        type="file"
+                        accept="image/*"
+                        disabled={compressingPhoto}
+                        onChange={handlePhotoFileChange}
+                        className="sr-only"
+                      />
                       <PlayerAvatar
                         name={editDisplayName || currentUser.name}
                         photoURL={editPhotoURL}
                         hue={currentUser.avatarHue}
                         size="xl"
+                        className="ring-2 ring-emerald-500/35 group-hover:ring-gold/70 transition-all group-active:scale-95"
                       />
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="text-xs font-bold uppercase tracking-wider text-white">
-                          Profile Photo
-                        </div>
-                        <p className="text-[11px] text-slate-400 leading-snug">
-                          JPG, PNG or WebP • Auto-cropped to a square avatar.
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <input
-                        ref={photoInputRef}
-                        type="file"
-                        accept="image/*"
-                        onChange={handlePhotoFileChange}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        disabled={compressingPhoto}
-                        onClick={() => photoInputRef.current?.click()}
-                        className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-felt-bright px-3 py-2 text-xs font-bold text-white hover:bg-emerald-500 transition-colors disabled:opacity-60"
+                      {compressingPhoto && (
+                        <span className="absolute inset-0 flex items-center justify-center rounded-full bg-black/60 backdrop-blur-[1px]">
+                          <RefreshCw className="h-5 w-5 text-gold animate-spin" />
+                        </span>
+                      )}
+                      <span
+                        className="absolute -bottom-0.5 -right-0.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-club-card bg-felt-bright text-white shadow-md transition-transform group-hover:scale-105 group-hover:bg-emerald-500 group-active:scale-95"
+                        aria-hidden="true"
                       >
                         <Camera className="h-3.5 w-3.5" />
-                        <span>{compressingPhoto ? 'Compressing...' : 'Change Photo'}</span>
-                      </button>
-                      {(editPhotoURL || currentUser.googlePhotoURL) && (
-                        <button
-                          type="button"
-                          disabled={compressingPhoto || !editPhotoURL}
-                          onClick={handleRemovePhoto}
-                          className="rounded-xl border border-slate-600 bg-slate-800 px-3 py-2 text-xs font-bold text-slate-200 hover:border-rose-500/60 hover:text-rose-300 transition-colors disabled:opacity-40"
-                        >
-                          Remove
-                        </button>
-                      )}
+                      </span>
+                    </label>
+
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="truncate font-display text-xl sm:text-2xl font-bold text-white leading-tight">
+                          {editDisplayName.trim() || currentUser.name}
+                        </span>
+                        {userClanTag && (
+                          <span className="shrink-0 rounded border border-gold/45 bg-gold/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold leading-none">
+                            [{userClanTag}]
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-xs font-medium text-emerald-300/90">
+                        {editBio.trim() ||
+                          (editPreferredMode === 'snooker'
+                            ? 'Snooker'
+                            : editPreferredMode === 'eightball'
+                              ? '8-Ball Pool'
+                              : 'Snooker • 8-Ball')}
+                      </div>
+                      <div className="font-mono text-[11px] font-semibold text-slate-300 tabular-nums truncate">
+                        <span className="text-gold">{userSeasonStats.points} Pts</span>
+                        <span className="text-slate-500"> • </span>
+                        <span>
+                          {userSeasonStats.wins} {userSeasonStats.wins === 1 ? 'Win' : 'Wins'}
+                        </span>
+                        <span className="text-slate-500"> • </span>
+                        <span className="text-emerald-300">{userSeasonStats.winRate}% WR</span>
+                      </div>
                     </div>
                   </div>
 
