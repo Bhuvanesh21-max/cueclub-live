@@ -760,6 +760,7 @@ export default function App() {
 
   // Profile Modal state
   const [showProfileModal, setShowProfileModal] = useState(false);
+  const [showMatchComplete, setShowMatchComplete] = useState(false);
   const [profileSection, setProfileSection] = useState('edit'); // 'edit' | 'stats' | 'history' | 'settings'
   const [statsScope, setStatsScope] = useState('season'); // 'season' | 'career'
   const [historyFilter, setHistoryFilter] = useState('all'); // 'all' | 'snooker' | 'eightball'
@@ -1091,8 +1092,8 @@ export default function App() {
       if (found) {
         setRooms((prev) => ({ ...prev, [code]: found }));
         setActiveCode(code);
-        setTab(found.status === 'live' ? 'play' : 'lobby');
-        showToast(`Joined Room ${code}`, 'success');
+        setTab('lobby');
+        showToast(`Joined Room ${code} — Tap an open slot to sit`, 'success');
       } else {
         showToast(`Room ${code} not found`, 'error');
       }
@@ -1748,8 +1749,8 @@ export default function App() {
     }
     setActiveCode(cleaned);
     setJoinCodeInput('');
-    setTab(found.status === 'live' ? 'play' : 'lobby');
-    showToast(`Joined Room ${cleaned}`, 'success');
+    setTab('lobby');
+    showToast(`Joined Room ${cleaned} — Tap an open slot to sit`, 'success');
   };
 
   const handleCopyCode = async (codeToCopy) => {
@@ -1800,10 +1801,13 @@ export default function App() {
         }
       }
       const next = cloneObj(match);
+      const liveClan = !player.isGuest ? playerClanMap[player.id] : null;
       next.teams[teamKey].players[slotIndex] = {
         id: player.id,
         name: player.name,
         photoURL: profilesMap[player.id]?.photoURL ?? player.photoURL ?? null,
+        clanId: liveClan?.clanId ?? player.clanId ?? null,
+        clanTag: liveClan?.clanTag ?? player.clanTag ?? null,
         isGuest: Boolean(player.isGuest),
         avatarHue: player.avatarHue || (player.isGuest ? 'slate' : pickHue(player.name)),
       };
@@ -1812,6 +1816,21 @@ export default function App() {
       setGuestSlotName('');
       showToast(`${player.name} added to ${next.teams[teamKey].name} (${teamKey}${slotIndex + 1})`, 'success');
       return { nextMatch: next, nextLeaderboard: nextBoard };
+    });
+  };
+
+  const handleSitInSlot = (teamKey, slotIndex) => {
+    if (!currentUser || !activeMatch) return;
+    if (activeMatch.teams[teamKey]?.players?.[slotIndex]) {
+      showToast('That slot is already taken', 'warning');
+      return;
+    }
+    handleAssignSlot(teamKey, slotIndex, {
+      ...currentUser,
+      photoURL: profilesMap[currentUser.id]?.photoURL ?? currentUser.photoURL ?? null,
+      clanId: myClan?.id ?? playerClanMap[currentUser.id]?.clanId ?? currentUser.clanId ?? null,
+      clanTag: myClan?.tag ?? playerClanMap[currentUser.id]?.clanTag ?? currentUser.clanTag ?? null,
+      isGuest: false,
     });
   };
 
@@ -2080,7 +2099,10 @@ export default function App() {
       }
       const order = buildTurnOrder(match);
       const slot = order[match.turnIndex % order.length];
-      if (!slot) return null;
+      if (!slot || !slot.player) {
+        showToast('Seat a player in this slot in the Lobby first', 'warning');
+        return null;
+      }
       const shooter = slot.player;
       const before = getMatchSnapshot(match);
       const next = cloneObj(match);
@@ -2133,9 +2155,16 @@ export default function App() {
   // SNOOKER: Foul (+4, +5, +6, +7) -> points to opponent, reset break, advance turn
   const handleSnookerFoul = (points) => {
     commitMatchUpdate((match) => {
+      if (match.matchFinished) {
+        showToast('Match finished — start a rematch or switch rooms', 'warning');
+        return null;
+      }
       const order = buildTurnOrder(match);
       const slot = order[match.turnIndex % order.length];
-      if (!slot) return null;
+      if (!slot || !slot.player) {
+        showToast('Seat a player in this slot in the Lobby first', 'warning');
+        return null;
+      }
       const opp = slot.team === 'A' ? 'B' : 'A';
       const before = getMatchSnapshot(match);
       const next = cloneObj(match);
@@ -2234,7 +2263,10 @@ export default function App() {
       }
       const order = buildTurnOrder(match);
       const slot = order[match.turnIndex % order.length];
-      if (!slot) return null;
+      if (!slot || !slot.player) {
+        showToast('Seat a player in this slot in the Lobby first', 'warning');
+        return null;
+      }
       const shooter = slot.player;
       const before = getMatchSnapshot(match);
       const next = cloneObj(match);
@@ -2289,7 +2321,10 @@ export default function App() {
       }
       const order = buildTurnOrder(match);
       const slot = order[match.turnIndex % order.length];
-      if (!slot) return null;
+      if (!slot || !slot.player) {
+        showToast('Seat a player in this slot in the Lobby first', 'warning');
+        return null;
+      }
       const opp = slot.team === 'A' ? 'B' : 'A';
       const before = getMatchSnapshot(match);
       const next = cloneObj(match);
@@ -2341,7 +2376,10 @@ export default function App() {
     commitMatchUpdate((match, board) => {
       const order = buildTurnOrder(match);
       const slot = order[match.turnIndex % order.length];
-      if (!slot) return null;
+      if (!slot || !slot.player) {
+        showToast('Seat a player in this slot in the Lobby first', 'warning');
+        return null;
+      }
       const shooter = slot.player;
       const before = getMatchSnapshot(match);
       const next = cloneObj(match);
@@ -2571,6 +2609,7 @@ export default function App() {
         );
       }
 
+      setShowMatchComplete(true);
       return { nextMatch: next, nextLeaderboard: nextBoard, matchHistoryRecord };
     });
   };
@@ -2674,6 +2713,8 @@ export default function App() {
       showToast('Rematch ready! Scores reset cleanly', 'success');
       return { nextMatch: next };
     });
+    setShowMatchComplete(false);
+    setTab('play');
   };
 
   /* -------------------- LEADERBOARD & CLAN COMPUTATION -------------------- */
@@ -3821,19 +3862,43 @@ export default function App() {
         {tab === 'lobby' && (
           <div className="space-y-5">
             {!activeMatch ? (
-              <div className="rounded-2xl border border-dashed border-club-border bg-club-surface p-10 text-center space-y-4">
+              <div className="rounded-2xl border border-dashed border-club-border bg-club-surface p-6 sm:p-10 text-center space-y-5">
                 <Users className="mx-auto h-10 w-10 text-slate-500" />
-                <h2 className="font-display text-2xl font-bold text-white">No Active Table Selected</h2>
-                <p className="mx-auto max-w-md text-sm text-slate-400">
-                  Create a new Snooker or 8-Ball Pool match or enter a 4-digit Room Code in Quick Join.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setTab('home')}
-                  className="inline-flex items-center gap-2 rounded-xl bg-felt-bright px-5 py-3 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
-                >
-                  Go to Home
-                </button>
+                <div className="space-y-1.5">
+                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">No Active Match</h2>
+                  <p className="mx-auto max-w-md text-sm text-slate-400">
+                    Create a new room or enter a 4-digit join code to start playing.
+                  </p>
+                </div>
+                <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setTab('home')}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-felt-bright px-5 py-3 text-sm font-extrabold text-white hover:bg-emerald-500 active:scale-[0.99] transition-all"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Create Match
+                  </button>
+                  <form onSubmit={handleQuickJoin} className="flex gap-2 min-w-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      size={4}
+                      value={joinCodeInput}
+                      onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="4-digit code"
+                      aria-label="Join with 4-digit room code"
+                      className="flex-1 min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-center font-mono text-base font-bold tracking-[0.2em] text-gold placeholder:text-slate-500 placeholder:text-xs placeholder:tracking-normal focus:border-gold focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="shrink-0 rounded-xl bg-gold px-4 py-2.5 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
+                    >
+                      Join
+                    </button>
+                  </form>
+                </div>
               </div>
             ) : (
               <>
@@ -3954,110 +4019,181 @@ export default function App() {
                 </section>
 
                 {/* Team A vs Team B Slots */}
-                <div className="grid gap-3.5 sm:gap-5 sm:grid-cols-2">
-                  {(['A', 'B']).map((teamKey) => {
-                    const team = activeMatch.teams[teamKey];
-                    const accentText = teamKey === 'A' ? 'text-emerald-400' : 'text-sky-400';
-                    const accentBorder =
-                      teamKey === 'A' ? 'border-emerald-500/35' : 'border-sky-500/35';
-                    const badgeBg =
-                      teamKey === 'A' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-sky-500/15 text-sky-300';
-
-                    return (
-                      <section
-                        key={teamKey}
-                        className={`rounded-2xl border ${accentBorder} bg-club-surface p-3.5 sm:p-5 space-y-2.5 sm:space-y-4 min-w-0`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            <span className={`shrink-0 rounded-lg px-2 py-1 font-mono text-xs font-extrabold ${badgeBg}`}>
-                              {teamKey}
-                            </span>
-                            <input
-                              type="text"
-                              value={team.name}
-                              onChange={(e) => handleRenameTeam(teamKey, e.target.value)}
-                              aria-label={`Team ${teamKey} name`}
-                              className="w-full min-w-0 rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 font-display text-xl sm:text-2xl font-bold text-white focus:border-club-border focus:bg-[#0b1120] focus:outline-none"
-                            />
-                          </div>
-                          <span className={`shrink-0 whitespace-nowrap text-[11px] sm:text-xs font-semibold ${accentText}`}>
-                            {team.players.filter(Boolean).length}/{team.players.length} Filled
-                          </span>
+                {(() => {
+                  const isCurrentUserSeated = Boolean(
+                    currentUser &&
+                      [...activeMatch.teams.A.players, ...activeMatch.teams.B.players].some(
+                        (p) => p && p.id === currentUser.id
+                      )
+                  );
+                  return (
+                    <>
+                      {!isCurrentUserSeated && (
+                        <div className="rounded-xl border border-gold/45 bg-gold/10 px-3.5 py-2.5 text-xs font-semibold text-gold flex items-center gap-2">
+                          <UserPlus className="h-4 w-4 shrink-0" />
+                          <span>Tap any open slot below to sit down and join the match.</span>
                         </div>
+                      )}
+                      <div className="grid gap-3.5 sm:gap-5 sm:grid-cols-2">
+                        {(['A', 'B']).map((teamKey) => {
+                          const team = activeMatch.teams[teamKey];
+                          const accentText = teamKey === 'A' ? 'text-emerald-400' : 'text-sky-400';
+                          const accentBorder =
+                            teamKey === 'A' ? 'border-emerald-500/35' : 'border-sky-500/35';
+                          const badgeBg =
+                            teamKey === 'A' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-sky-500/15 text-sky-300';
 
-                        <div className="space-y-2">
-                          {team.players.map((player, idx) => (
-                            <div
-                              key={`${teamKey}-${idx}`}
-                              className="flex items-center justify-between gap-2 rounded-xl border border-club-border bg-club-card p-2.5 sm:p-3 min-w-0"
+                          return (
+                            <section
+                              key={teamKey}
+                              className={`rounded-2xl border ${accentBorder} bg-club-surface p-3.5 sm:p-5 space-y-2.5 sm:space-y-4 min-w-0`}
                             >
-                              {player ? (
-                                <>
-                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                    <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold ${badgeBg}`}>
-                                      {teamKey}
-                                      {idx + 1}
-                                    </span>
-                                    <PlayerAvatar
-                                      name={player.name}
-                                      photoURL={
-                                        !player.isGuest
-                                          ? profilesMap[player.id]?.photoURL ?? player.photoURL
-                                          : null
-                                      }
-                                      hue={player.avatarHue}
-                                      isGuest={player.isGuest}
-                                      size="sm"
-                                    />
-                                    <div className="min-w-0 flex-1">
-                                      <div className="truncate text-sm font-bold text-white">{player.name}</div>
-                                      <div
-                                        className={`truncate text-[10px] sm:text-[11px] font-semibold ${
-                                          player.isGuest ? 'text-slate-400' : 'text-emerald-400'
-                                        }`}
-                                      >
-                                        {player.isGuest ? 'Guest · Unranked' : 'Club Ranked'}
-                                      </div>
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 flex-1 min-w-0">
+                                  <span className={`shrink-0 rounded-lg px-2 py-1 font-mono text-xs font-extrabold ${badgeBg}`}>
+                                    {teamKey}
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={team.name}
+                                    onChange={(e) => handleRenameTeam(teamKey, e.target.value)}
+                                    aria-label={`Team ${teamKey} name`}
+                                    className="w-full min-w-0 rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 font-display text-xl sm:text-2xl font-bold text-white focus:border-club-border focus:bg-[#0b1120] focus:outline-none"
+                                  />
+                                </div>
+                                <span className={`shrink-0 whitespace-nowrap text-[11px] sm:text-xs font-semibold ${accentText}`}>
+                                  {team.players.filter(Boolean).length}/{team.players.length} Filled
+                                </span>
+                              </div>
+
+                              <div className="space-y-2">
+                                {team.players.map((player, idx) => {
+                                  const seatClanTag =
+                                    player && !player.isGuest
+                                      ? playerClanMap[player.id]?.clanTag || player.clanTag || null
+                                      : null;
+                                  const isMeSeated = Boolean(player && currentUser && player.id === currentUser.id);
+                                  return (
+                                    <div
+                                      key={`${teamKey}-${idx}`}
+                                      className={`flex items-center justify-between gap-2 rounded-xl border p-2.5 sm:p-3 min-w-0 transition-colors ${
+                                        player
+                                          ? isMeSeated
+                                            ? 'border-emerald-400/55 bg-emerald-500/[0.08]'
+                                            : 'border-club-border bg-club-card'
+                                          : !isCurrentUserSeated
+                                            ? 'border-dashed border-gold/60 bg-gold/[0.07] hover:bg-gold/[0.12]'
+                                            : 'border-dashed border-club-border bg-club-card'
+                                      }`}
+                                    >
+                                      {player ? (
+                                        <>
+                                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                            <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold ${badgeBg}`}>
+                                              {teamKey}
+                                              {idx + 1}
+                                            </span>
+                                            <PlayerAvatar
+                                              name={player.name}
+                                              photoURL={
+                                                !player.isGuest
+                                                  ? profilesMap[player.id]?.photoURL ?? player.photoURL
+                                                  : null
+                                              }
+                                              hue={player.avatarHue}
+                                              isGuest={player.isGuest}
+                                              size="sm"
+                                            />
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex items-center gap-1.5 min-w-0">
+                                                <span className="truncate text-sm font-bold text-white">{player.name}</span>
+                                                {seatClanTag && (
+                                                  <span className="shrink-0 rounded border border-gold/45 bg-gold/15 px-1 py-0.5 font-mono text-[9px] font-bold text-gold leading-none">
+                                                    [{seatClanTag}]
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <div
+                                                className={`truncate text-[10px] sm:text-[11px] font-semibold ${
+                                                  player.isGuest ? 'text-slate-400' : 'text-emerald-400'
+                                                }`}
+                                              >
+                                                {player.isGuest ? 'Guest · Unranked' : isMeSeated ? 'You · Club Ranked' : 'Club Ranked'}
+                                              </div>
+                                            </div>
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleClearSlot(teamKey, idx)}
+                                            className="shrink-0 rounded-lg border border-slate-700 p-1.5 sm:p-2 text-slate-400 hover:border-rose-500/60 hover:text-rose-300 transition-colors"
+                                            aria-label={`Remove ${player.name}`}
+                                          >
+                                            <X className="h-4 w-4" />
+                                          </button>
+                                        </>
+                                      ) : !isCurrentUserSeated ? (
+                                        <div className="flex w-full items-center gap-2 min-w-0">
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSitInSlot(teamKey, idx)}
+                                            className="flex flex-1 min-w-0 items-center justify-between gap-2 text-left text-gold hover:text-gold-bright transition-colors py-1"
+                                          >
+                                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                              <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold ${badgeBg}`}>
+                                                {teamKey}
+                                                {idx + 1}
+                                              </span>
+                                              <span className="truncate text-xs sm:text-sm font-extrabold">
+                                                Tap to Sit Here
+                                              </span>
+                                            </div>
+                                            <Check className="h-4 w-4 shrink-0 text-gold" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setEditingSlot({ team: teamKey, index: idx });
+                                              setGuestSlotName('');
+                                            }}
+                                            className="shrink-0 rounded-lg border border-club-border bg-club-surface p-1.5 text-slate-300 hover:border-emerald-400/60 hover:text-emerald-300 transition-colors"
+                                            aria-label={`Assign another player to ${teamKey}${idx + 1}`}
+                                            title="Assign another player or nickname"
+                                          >
+                                            <UserPlus className="h-4 w-4" />
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingSlot({ team: teamKey, index: idx });
+                                            setGuestSlotName('');
+                                          }}
+                                          className="flex w-full min-w-0 items-center justify-between gap-2 text-left text-slate-400 hover:text-white transition-colors py-1"
+                                        >
+                                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                            <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold ${badgeBg}`}>
+                                              {teamKey}
+                                              {idx + 1}
+                                            </span>
+                                            <span className="truncate text-xs sm:text-sm font-medium">
+                                              Empty Slot — Tap to Add
+                                            </span>
+                                          </div>
+                                          <UserPlus className="h-4 w-4 shrink-0 text-emerald-400" />
+                                        </button>
+                                      )}
                                     </div>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleClearSlot(teamKey, idx)}
-                                    className="shrink-0 rounded-lg border border-slate-700 p-1.5 sm:p-2 text-slate-400 hover:border-rose-500/60 hover:text-rose-300 transition-colors"
-                                    aria-label={`Remove ${player.name}`}
-                                  >
-                                    <X className="h-4 w-4" />
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingSlot({ team: teamKey, index: idx });
-                                    setGuestSlotName('');
-                                  }}
-                                  className="flex w-full min-w-0 items-center justify-between gap-2 text-left text-slate-400 hover:text-white transition-colors py-1"
-                                >
-                                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                    <span className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] sm:text-[11px] font-bold ${badgeBg}`}>
-                                      {teamKey}
-                                      {idx + 1}
-                                    </span>
-                                    <span className="truncate text-xs sm:text-sm font-medium">
-                                      Empty Slot — Tap to Add
-                                    </span>
-                                  </div>
-                                  <UserPlus className="h-4 w-4 shrink-0 text-emerald-400" />
-                                </button>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-                    );
-                  })}
-                </div>
+                                  );
+                                })}
+                              </div>
+                            </section>
+                          );
+                        })}
+                      </div>
+                    </>
+                  );
+                })()}
 
                 {/* Alternating Turn Rotation Preview */}
                 <section className="rounded-2xl border border-club-border bg-club-surface p-3 sm:p-4 flex flex-wrap items-center gap-1.5 sm:gap-2">
@@ -4089,19 +4225,43 @@ export default function App() {
         {tab === 'play' && (
           <div className="space-y-4">
             {!activeMatch ? (
-              <div className="rounded-2xl border border-dashed border-club-border bg-club-surface p-10 text-center space-y-4">
+              <div className="rounded-2xl border border-dashed border-club-border bg-club-surface p-6 sm:p-10 text-center space-y-5">
                 <Play className="mx-auto h-10 w-10 text-slate-500" />
-                <h2 className="font-display text-2xl font-bold text-white">No Live Match Running</h2>
-                <p className="mx-auto max-w-md text-sm text-slate-400">
-                  Start a Snooker or 8-Ball Pool table from Home, fill your slots in the Lobby, and tap Start Live Match.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setTab('home')}
-                  className="inline-flex items-center gap-2 rounded-xl bg-felt-bright px-5 py-3 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
-                >
-                  Create a Match
-                </button>
+                <div className="space-y-1.5">
+                  <h2 className="font-display text-2xl sm:text-3xl font-bold text-white">No Active Match</h2>
+                  <p className="mx-auto max-w-md text-sm text-slate-400">
+                    Create a new room or enter a 4-digit join code to start playing.
+                  </p>
+                </div>
+                <div className="mx-auto flex w-full max-w-md flex-col gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setTab('home')}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-felt-bright px-5 py-3 text-sm font-extrabold text-white hover:bg-emerald-500 active:scale-[0.99] transition-all"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Create Match
+                  </button>
+                  <form onSubmit={handleQuickJoin} className="flex gap-2 min-w-0">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={4}
+                      size={4}
+                      value={joinCodeInput}
+                      onChange={(e) => setJoinCodeInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="4-digit code"
+                      aria-label="Join with 4-digit room code"
+                      className="flex-1 min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-center font-mono text-base font-bold tracking-[0.2em] text-gold placeholder:text-slate-500 placeholder:text-xs placeholder:tracking-normal focus:border-gold focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="shrink-0 rounded-xl bg-gold px-4 py-2.5 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
+                    >
+                      Join
+                    </button>
+                  </form>
+                </div>
               </div>
             ) : (
               <>
@@ -4258,49 +4418,88 @@ export default function App() {
                     })}
                   </div>
 
-                  {/* Gold "On Strike" Turn Rotation Banner */}
-                  <div className="animate-strike-pulse rounded-xl border border-gold/65 bg-gradient-to-r from-amber-500/20 via-gold/15 to-amber-500/10 p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
-                    <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                      <PlayerAvatar
-                        name={activePlayer?.name || activeTurnSlot?.label || '?'}
-                        photoURL={
-                          activePlayer && !activePlayer.isGuest
-                            ? profilesMap[activePlayer.id]?.photoURL ?? activePlayer.photoURL
-                            : null
-                        }
-                        hue={activePlayer?.avatarHue || 'amber'}
-                        isGuest={activePlayer?.isGuest}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="text-[10px] font-black uppercase tracking-[0.16em] sm:tracking-[0.2em] text-gold">
-                            On Strike · {activeTurnSlot?.label}
-                          </span>
-                          {activePlayer?.isGuest ? (
-                            <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
-                              Guest · Unranked
+                  {/* Gold "On Strike" Turn Rotation Banner (Guarded for Empty Slots) */}
+                  {activePlayer ? (
+                    <div className="animate-strike-pulse rounded-xl border border-gold/65 bg-gradient-to-r from-amber-500/20 via-gold/15 to-amber-500/10 p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+                      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                        <PlayerAvatar
+                          name={activePlayer.name}
+                          photoURL={
+                            !activePlayer.isGuest
+                              ? profilesMap[activePlayer.id]?.photoURL ?? activePlayer.photoURL
+                              : null
+                          }
+                          hue={activePlayer.avatarHue || 'amber'}
+                          isGuest={activePlayer.isGuest}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-black uppercase tracking-[0.16em] sm:tracking-[0.2em] text-gold">
+                              On Strike · {activeTurnSlot?.label}
                             </span>
-                          ) : (
-                            <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
-                              Ranked
-                            </span>
-                          )}
-                        </div>
-                        <div className="truncate font-display text-xl sm:text-2xl font-extrabold text-white leading-tight">
-                          {activePlayer?.name || activeTurnSlot?.label || 'Assign player in Lobby'}
+                            {activePlayer.isGuest ? (
+                              <span className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300">
+                                Guest · Unranked
+                              </span>
+                            ) : (
+                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                Ranked
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-display text-xl sm:text-2xl font-extrabold text-white leading-tight">
+                            {activePlayer.name}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleNextPlayer(false)}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-gold px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all shrink-0"
-                    >
-                      <ArrowRightLeft className="h-4 w-4" />
-                      Switch Turn / Next Player
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={() => handleNextPlayer(false)}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-xl bg-gold px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all shrink-0"
+                      >
+                        <ArrowRightLeft className="h-4 w-4" />
+                        Switch Turn / Next Player
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-amber-500/45 bg-club-card p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
+                      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-dashed border-slate-500 bg-slate-900 text-slate-400">
+                          <UserPlus className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                              Empty Slot · {activeTurnSlot?.label || 'Unassigned'}
+                            </span>
+                          </div>
+                          <div className="text-xs sm:text-sm font-bold text-slate-200 leading-snug">
+                            Seat a player in the Lobby before scoring shots or fouls.
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setTab('lobby')}
+                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-extrabold text-slate-950 hover:bg-emerald-400 active:scale-95 transition-all"
+                        >
+                          <Users className="h-4 w-4" />
+                          Seat in Lobby
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleNextPlayer(false)}
+                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-xl border border-club-border bg-club-surface px-3 py-2.5 text-xs font-bold text-slate-200 hover:border-gold hover:text-gold transition-colors"
+                        >
+                          <ArrowRightLeft className="h-3.5 w-3.5" />
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Quick Tap Turn Order Strip */}
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -4382,7 +4581,10 @@ export default function App() {
 
                       <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 sm:gap-2.5">
                         {SNOOKER_BALLS.map((ball) => {
-                          const disabled = ball.key === 'red' && activeMatch.redsRemaining <= 0;
+                          const disabled =
+                            (ball.key === 'red' && activeMatch.redsRemaining <= 0) ||
+                            !activePlayer ||
+                            Boolean(activeMatch.matchFinished);
                           return (
                             <button
                               key={ball.key}
@@ -4429,8 +4631,9 @@ export default function App() {
                             <button
                               key={pts}
                               type="button"
+                              disabled={!activePlayer || Boolean(activeMatch.matchFinished)}
                               onClick={() => handleSnookerFoul(pts)}
-                              className="rounded-xl border border-rose-500/40 bg-rose-500/10 py-2.5 sm:py-3 font-mono text-sm sm:text-base font-extrabold text-rose-200 hover:bg-rose-500/25 active:scale-95 transition-all"
+                              className="rounded-xl border border-rose-500/40 bg-rose-500/10 py-2.5 sm:py-3 font-mono text-sm sm:text-base font-extrabold text-rose-200 hover:bg-rose-500/25 active:scale-95 transition-all disabled:opacity-35 disabled:pointer-events-none"
                             >
                               Foul +{pts}
                             </button>
@@ -4688,8 +4891,8 @@ export default function App() {
                               key={ball.num}
                               type="button"
                               onClick={() => handlePoolBallTap(ball)}
-                              disabled={potted || Boolean(activeMatch.rackWinner)}
-                              className="group flex flex-col items-center gap-1 rounded-xl p-1 sm:p-1.5 transition-transform active:scale-90 disabled:cursor-not-allowed"
+                              disabled={potted || Boolean(activeMatch.rackWinner) || Boolean(activeMatch.matchFinished) || !activePlayer}
+                              className="group flex flex-col items-center gap-1 rounded-xl p-1 sm:p-1.5 transition-transform active:scale-90 disabled:cursor-not-allowed disabled:opacity-45"
                               title={`Pot ${ball.name}`}
                             >
                               <PoolBallIcon ball={ball} potted={potted} />
@@ -4706,7 +4909,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => handleEightBallWin(false)}
-                          disabled={Boolean(activeMatch.rackWinner)}
+                          disabled={Boolean(activeMatch.rackWinner) || Boolean(activeMatch.matchFinished) || !activePlayer}
                           className="flex items-center justify-center gap-2 rounded-xl bg-felt-bright py-3.5 px-4 text-sm font-extrabold text-white shadow-lg hover:bg-emerald-500 active:scale-[0.98] disabled:opacity-40 transition-all"
                         >
                           <Trophy className="h-4 w-4 text-gold" />
@@ -4715,7 +4918,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={handleEightBallScratchLoss}
-                          disabled={Boolean(activeMatch.rackWinner)}
+                          disabled={Boolean(activeMatch.rackWinner) || Boolean(activeMatch.matchFinished) || !activePlayer}
                           className="flex items-center justify-center gap-2 rounded-xl border border-rose-500/50 bg-rose-500/15 py-3.5 px-4 text-sm font-extrabold text-rose-200 hover:bg-rose-500/25 active:scale-[0.98] disabled:opacity-40 transition-all"
                         >
                           <AlertTriangle className="h-4 w-4" />
@@ -6291,6 +6494,107 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* ======================== MODAL: MATCH COMPLETE (POST-MATCH REMATCH PROMPT) ======================== */}
+      {showMatchComplete && activeMatch && activeMatch.matchFinished && activeMatch.matchWinner && (() => {
+        const winnerKey = activeMatch.matchWinner;
+        const winnerTeam = activeMatch.teams[winnerKey];
+        const isSnooker = activeMatch.gameType === 'snooker';
+        const scoreA = isSnooker ? activeMatch.teams.A.score : activeMatch.teams.A.framesWon;
+        const scoreB = isSnooker ? activeMatch.teams.B.score : activeMatch.teams.B.framesWon;
+        const scoreLabel = isSnooker ? 'Final Score' : 'Final Racks';
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
+            <div className="w-full max-w-sm min-w-0 rounded-2xl border border-gold/55 bg-club-surface p-5 sm:p-6 shadow-2xl space-y-5 text-center">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl border border-gold/60 bg-gold/15 text-gold shadow-gold">
+                <Crown className="h-8 w-8" />
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-emerald-400">
+                  Match Complete
+                </p>
+                <h2 className="font-display text-3xl font-extrabold text-white leading-tight break-words">
+                  {winnerTeam.name} Wins!
+                </h2>
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-gold/50 bg-gold/15 px-3 py-1 font-mono text-xs font-extrabold text-gold">
+                  <Trophy className="h-3.5 w-3.5" />
+                  <span>+{MATCH_WIN_POINTS} Rank Pts</span>
+                </div>
+              </div>
+
+              {/* Final Scoreline */}
+              <div className="rounded-xl border border-club-border bg-[#0b1120] p-4 space-y-2">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  {scoreLabel} · {isSnooker ? 'Snooker' : '8-Ball Pool'} {activeMatch.format}
+                </div>
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="min-w-0 flex-1 text-left">
+                    <div
+                      className={`truncate text-xs font-bold ${
+                        winnerKey === 'A' ? 'text-emerald-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {activeMatch.teams.A.name}
+                    </div>
+                  </div>
+                  <div className="shrink-0 font-mono text-2xl font-extrabold text-white tabular-nums px-2">
+                    {scoreA} – {scoreB}
+                  </div>
+                  <div className="min-w-0 flex-1 text-right">
+                    <div
+                      className={`truncate text-xs font-bold ${
+                        winnerKey === 'B' ? 'text-sky-300' : 'text-slate-400'
+                      }`}
+                    >
+                      {activeMatch.teams.B.name}
+                    </div>
+                  </div>
+                </div>
+                {isSnooker && (activeMatch.teams.A.framesWon > 0 || activeMatch.teams.B.framesWon > 0) && (
+                  <div className="text-[11px] font-mono text-slate-400">
+                    Frames: {activeMatch.teams.A.framesWon} – {activeMatch.teams.B.framesWon}
+                  </div>
+                )}
+              </div>
+
+              {/* Actions */}
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  onClick={handleRematch}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gold py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-[0.99] transition-all shadow-lg"
+                >
+                  <RefreshCw className="h-4 w-4" />
+                  <span>Request Rematch</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMatchComplete(false);
+                    setTab('lobby');
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-500/45 bg-emerald-500/15 py-2.5 text-sm font-bold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+                >
+                  <Users className="h-4 w-4" />
+                  <span>Back to Lobby</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMatchComplete(false);
+                    setActiveCode(null);
+                    setTab('home');
+                  }}
+                  className="w-full rounded-xl border border-club-border bg-club-card py-2.5 text-sm font-bold text-slate-300 hover:text-white hover:border-slate-500 transition-colors"
+                >
+                  Close / Done
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* In-App Toast Notifications */}
       <Toast toast={toast} onDismiss={() => setToast(null)} />
