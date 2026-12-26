@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRightLeft,
+  Calendar,
   Check,
   ChevronRight,
   Copy,
@@ -12,10 +13,11 @@ import {
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   Share2,
+  Shield,
   ShieldAlert,
   Sparkles,
+  Trash2,
   Trophy,
   Undo2,
   User,
@@ -23,12 +25,68 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, setDoc } from 'firebase/firestore';
+import {
+  arrayRemove,
+  arrayUnion,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  onSnapshot,
+  setDoc,
+} from 'firebase/firestore';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, db, googleProvider } from './firebase';
 
 /* ============================================================================
- * STORAGE LAYER (localStorage adapter — swap for Firestore/Supabase anytime)
+ * SEASON CYCLE HELPERS (25th-to-24th monthly cycle)
+ * ============================================================================ */
+
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function getCurrentSeasonInfo(date = new Date()) {
+  const year = date.getFullYear();
+  const month = date.getMonth();
+  const day = date.getDate();
+
+  const startYear = day >= 25 ? year : month === 0 ? year - 1 : year;
+  const startMonth = day >= 25 ? month : month === 0 ? 11 : month - 1;
+  const endYear = startMonth === 11 ? startYear + 1 : startYear;
+  const endMonth = (startMonth + 1) % 12;
+
+  const startsAt = new Date(startYear, startMonth, 25, 0, 0, 0, 0);
+  const nextReset = new Date(endYear, endMonth, 25, 0, 0, 0, 0);
+  const endsAt = new Date(endYear, endMonth, 24, 23, 59, 59, 999);
+
+  const seasonId = `${startYear}-${String(startMonth + 1).padStart(2, '0')}`;
+  const label = `${MONTH_SHORT[startMonth]} 25 – ${MONTH_SHORT[endMonth]} 24`;
+  const daysLeft = Math.max(0, Math.ceil((nextReset.getTime() - date.getTime()) / 86400000));
+
+  return { seasonId, label, startsAt, endsAt, daysLeft };
+}
+
+function getPreviousSeasonInfo(date = new Date()) {
+  const current = getCurrentSeasonInfo(date);
+  const prevRef = new Date(current.startsAt.getTime() - 86400000 * 5);
+  return getCurrentSeasonInfo(prevRef);
+}
+
+const INVITE_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function generateClanCode(existingClans = {}) {
+  const used = new Set(Object.values(existingClans).map((c) => c.code));
+  for (let i = 0; i < 40; i += 1) {
+    let code = '';
+    for (let j = 0; j < 6; j += 1) {
+      code += INVITE_CODE_CHARS[Math.floor(Math.random() * INVITE_CODE_CHARS.length)];
+    }
+    if (!used.has(code)) return code;
+  }
+  return String(Date.now()).slice(-6).toUpperCase();
+}
+
+/* ============================================================================
+ * STORAGE LAYER (localStorage adapter — synced with Firebase Firestore)
  * ============================================================================ */
 
 const STORAGE_KEYS = {
@@ -37,6 +95,7 @@ const STORAGE_KEYS = {
   activeMatch: 'cueclub_live_match_v2',
   rooms: 'cueclub_live_rooms_v2',
   leaderboard: 'cueclub_live_leaderboard_v2',
+  clans: 'cueclub_live_clans_v2',
 };
 
 function safeRead(key, fallback) {
@@ -69,8 +128,12 @@ const CueClubStore = {
   },
   getProfiles: () => safeRead(STORAGE_KEYS.profiles, []),
   setProfiles: (profiles) => safeWrite(STORAGE_KEYS.profiles, profiles),
-  getLeaderboard: () => safeRead(STORAGE_KEYS.leaderboard, {}),
-  setLeaderboard: (board) => safeWrite(STORAGE_KEYS.leaderboard, board),
+  getLeaderboard: (seasonId) =>
+    safeRead(seasonId ? `${STORAGE_KEYS.leaderboard}_${seasonId}` : STORAGE_KEYS.leaderboard, {}),
+  setLeaderboard: (board, seasonId) =>
+    safeWrite(seasonId ? `${STORAGE_KEYS.leaderboard}_${seasonId}` : STORAGE_KEYS.leaderboard, board),
+  getClans: () => safeRead(STORAGE_KEYS.clans, {}),
+  setClans: (clans) => safeWrite(STORAGE_KEYS.clans, clans),
   getRooms: () => safeRead(STORAGE_KEYS.rooms, {}),
   setRooms: (rooms) => safeWrite(STORAGE_KEYS.rooms, rooms),
   getActiveMatchCode: () => safeRead(STORAGE_KEYS.activeMatch, null),
@@ -86,41 +149,76 @@ async function syncRoomToCloud(code, matchData) {
   }
 }
 
-async function syncPlayerStatsToCloud(playerEntry) {
-  if (!playerEntry?.playerId) return;
+async function syncPlayerStatsToCloud(seasonId, playerEntry) {
+  if (!seasonId || !playerEntry?.playerId) return;
   try {
-    await setDoc(doc(db, 'leaderboard', playerEntry.playerId), playerEntry, { merge: true });
+    await setDoc(
+      doc(db, 'seasons', seasonId, 'leaderboard', playerEntry.playerId),
+      playerEntry,
+      { merge: true }
+    );
   } catch (err) {
     console.error('Failed to sync player stats to Firestore:', err);
   }
 }
 
-async function deletePlayerStatsFromCloud(playerId) {
-  if (!playerId) return;
+async function deletePlayerStatsFromCloud(seasonId, playerId) {
+  if (!seasonId || !playerId) return;
   try {
-    await deleteDoc(doc(db, 'leaderboard', playerId));
+    await deleteDoc(doc(db, 'seasons', seasonId, 'leaderboard', playerId));
   } catch (err) {
     console.error('Failed to delete player stats from Firestore:', err);
   }
 }
 
-async function clearLeaderboardInCloud() {
+async function fetchPlayerStatsFromCloud(seasonId, playerId) {
+  if (!seasonId || !playerId) return null;
   try {
-    const snap = await getDocs(collection(db, 'leaderboard'));
-    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
-  } catch (err) {
-    console.error('Failed to clear Firestore leaderboard:', err);
-  }
-}
-
-async function fetchPlayerStatsFromCloud(playerId) {
-  if (!playerId) return null;
-  try {
-    const snap = await getDoc(doc(db, 'leaderboard', playerId));
+    const snap = await getDoc(doc(db, 'seasons', seasonId, 'leaderboard', playerId));
     return snap.exists() ? snap.data() : null;
   } catch (err) {
     console.error('Failed to fetch player stats from Firestore:', err);
     return null;
+  }
+}
+
+async function syncClanToCloud(clan) {
+  if (!clan?.id) return;
+  try {
+    await setDoc(doc(db, 'clans', clan.id), clan, { merge: true });
+  } catch (err) {
+    console.error('Failed to sync clan to Firestore:', err);
+  }
+}
+
+async function addClanMemberInCloud(clanId, memberId) {
+  if (!clanId || !memberId) return;
+  try {
+    await setDoc(doc(db, 'clans', clanId), { memberIds: arrayUnion(memberId) }, { merge: true });
+  } catch (err) {
+    console.error('Failed to add clan member in Firestore:', err);
+  }
+}
+
+async function removeClanMemberInCloud(clanId, memberId, extraPatch = {}) {
+  if (!clanId || !memberId) return;
+  try {
+    await setDoc(
+      doc(db, 'clans', clanId),
+      { memberIds: arrayRemove(memberId), ...extraPatch },
+      { merge: true }
+    );
+  } catch (err) {
+    console.error('Failed to remove clan member in Firestore:', err);
+  }
+}
+
+async function deleteClanFromCloud(clanId) {
+  if (!clanId) return;
+  try {
+    await deleteDoc(doc(db, 'clans', clanId));
+  } catch (err) {
+    console.error('Failed to delete clan from Firestore:', err);
   }
 }
 
@@ -271,6 +369,8 @@ function emptyLeaderboardEntry(player) {
   return {
     playerId: player.id,
     name: player.name,
+    clanId: player.clanId || null,
+    clanTag: player.clanTag || null,
     snooker: { points: 0, ballsPotted: 0, highestBreak: 0, strikes: 0 },
     eightball: { points: 0, ballsPotted: 0, strikes: 0 },
   };
@@ -464,10 +564,20 @@ function Toast({ toast, onDismiss }) {
  * ============================================================================ */
 
 export default function App() {
-  const [tab, setTab] = useState('home'); // 'home' | 'lobby' | 'play' | 'ranks'
+  const currentSeason = useMemo(() => getCurrentSeasonInfo(), []);
+  const previousSeason = useMemo(() => getPreviousSeasonInfo(), []);
+
+  const [tab, setTab] = useState('home'); // 'home' | 'lobby' | 'play' | 'ranks' | 'clans'
   const [currentUser, setCurrentUser] = useState(() => CueClubStore.getCurrentUser());
   const [profiles, setProfiles] = useState(() => CueClubStore.getProfiles());
-  const [leaderboard, setLeaderboard] = useState(() => CueClubStore.getLeaderboard());
+  const [leaderboard, setLeaderboard] = useState(() =>
+    CueClubStore.getLeaderboard(currentSeason.seasonId)
+  );
+  const [prevLeaderboard, setPrevLeaderboard] = useState(() =>
+    CueClubStore.getLeaderboard(previousSeason.seasonId)
+  );
+  const [seasonView, setSeasonView] = useState('current'); // 'current' | 'previous'
+  const [clans, setClans] = useState(() => CueClubStore.getClans());
   const [rooms, setRooms] = useState(() => CueClubStore.getRooms());
   const [activeCode, setActiveCode] = useState(() => CueClubStore.getActiveMatchCode());
 
@@ -487,9 +597,15 @@ export default function App() {
   const [guestSlotName, setGuestSlotName] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Leaderboard filter & inline reset confirmation
+  // Clans UI state
+  const [clanNameInput, setClanNameInput] = useState('');
+  const [clanTagInput, setClanTagInput] = useState('');
+  const [joinClanCodeInput, setJoinClanCodeInput] = useState('');
+  const [copiedClanCode, setCopiedClanCode] = useState(false);
+  const [confirmLeaveClan, setConfirmLeaveClan] = useState(false);
+
+  // Leaderboard filter & cloud sync state
   const [rankFilter, setRankFilter] = useState('overall'); // 'overall' | 'snooker' | 'eightball'
-  const [confirmResetRanks, setConfirmResetRanks] = useState(false);
   const [cloudSyncLive, setCloudSyncLive] = useState(false);
 
   // Score animation cue
@@ -533,8 +649,16 @@ export default function App() {
   }, [profiles]);
 
   useEffect(() => {
-    CueClubStore.setLeaderboard(leaderboard);
-  }, [leaderboard]);
+    CueClubStore.setLeaderboard(leaderboard, currentSeason.seasonId);
+  }, [leaderboard, currentSeason.seasonId]);
+
+  useEffect(() => {
+    CueClubStore.setLeaderboard(prevLeaderboard, previousSeason.seasonId);
+  }, [prevLeaderboard, previousSeason.seasonId]);
+
+  useEffect(() => {
+    CueClubStore.setClans(clans);
+  }, [clans]);
 
   useEffect(() => {
     CueClubStore.setRooms(rooms);
@@ -544,38 +668,84 @@ export default function App() {
     CueClubStore.setActiveMatchCode(activeCode);
   }, [activeCode]);
 
-  // Real-time Firestore listener: per-player public leaderboard collection
+  const mapSeasonSnapshot = useCallback((snap) => {
+    const nextBoard = {};
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      if (data) {
+        nextBoard[docSnap.id] = {
+          playerId: data.playerId || docSnap.id,
+          name: data.name || 'Player',
+          clanId: data.clanId || null,
+          clanTag: data.clanTag || null,
+          snooker: {
+            points: data.snooker?.points || 0,
+            ballsPotted: data.snooker?.ballsPotted || 0,
+            highestBreak: data.snooker?.highestBreak || 0,
+            strikes: data.snooker?.strikes || 0,
+          },
+          eightball: {
+            points: data.eightball?.points || 0,
+            ballsPotted: data.eightball?.ballsPotted || 0,
+            strikes: data.eightball?.strikes || 0,
+          },
+        };
+      }
+    });
+    return nextBoard;
+  }, []);
+
+  // Real-time Firestore listener: current season leaderboard (auto-resets on the 25th)
   useEffect(() => {
     const unsubscribe = onSnapshot(
-      collection(db, 'leaderboard'),
+      collection(db, 'seasons', currentSeason.seasonId, 'leaderboard'),
       (snap) => {
-        const nextBoard = {};
-        snap.forEach((docSnap) => {
-          const data = docSnap.data();
-          if (data) {
-            nextBoard[docSnap.id] = {
-              playerId: data.playerId || docSnap.id,
-              name: data.name || 'Player',
-              snooker: {
-                points: data.snooker?.points || 0,
-                ballsPotted: data.snooker?.ballsPotted || 0,
-                highestBreak: data.snooker?.highestBreak || 0,
-                strikes: data.snooker?.strikes || 0,
-              },
-              eightball: {
-                points: data.eightball?.points || 0,
-                ballsPotted: data.eightball?.ballsPotted || 0,
-                strikes: data.eightball?.strikes || 0,
-              },
-            };
-          }
-        });
-        setLeaderboard(nextBoard);
+        setLeaderboard(mapSeasonSnapshot(snap));
         setCloudSyncLive(true);
       },
       (err) => {
-        console.error('Firestore leaderboard listener error:', err);
+        console.error('Firestore current season listener error:', err);
         setCloudSyncLive(false);
+      }
+    );
+    return () => unsubscribe();
+  }, [currentSeason.seasonId, mapSeasonSnapshot]);
+
+  // Real-time Firestore listener: previous archived season (only while viewing Previous Season)
+  useEffect(() => {
+    if (seasonView !== 'previous') return undefined;
+    const unsubscribe = onSnapshot(
+      collection(db, 'seasons', previousSeason.seasonId, 'leaderboard'),
+      (snap) => {
+        setPrevLeaderboard(mapSeasonSnapshot(snap));
+      },
+      (err) => {
+        console.error('Firestore previous season listener error:', err);
+      }
+    );
+    return () => unsubscribe();
+  }, [seasonView, previousSeason.seasonId, mapSeasonSnapshot]);
+
+  // Real-time Firestore listener: player-created clans
+  useEffect(() => {
+    const unsubscribe = onSnapshot(
+      collection(db, 'clans'),
+      (snap) => {
+        const nextClans = {};
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data) {
+            nextClans[docSnap.id] = {
+              ...data,
+              id: data.id || docSnap.id,
+              memberIds: Array.isArray(data.memberIds) ? data.memberIds : [],
+            };
+          }
+        });
+        setClans(nextClans);
+      },
+      (err) => {
+        console.error('Firestore clans listener error:', err);
       }
     );
     return () => unsubscribe();
@@ -645,7 +815,30 @@ export default function App() {
     setTimeout(() => setScorePulseTeam((prev) => (prev === teamKey ? null : prev)), 280);
   }, []);
 
-  // Helper to commit match + per-player leaderboard delta atomically (conflict-free across devices)
+  // Resolve current user's clan from live clans collection
+  const myClan = useMemo(() => {
+    if (!currentUser || currentUser.isGuest) return null;
+    if (currentUser.clanId && clans[currentUser.clanId]?.memberIds?.includes(currentUser.id)) {
+      return clans[currentUser.clanId];
+    }
+    return (
+      Object.values(clans).find((c) => Array.isArray(c.memberIds) && c.memberIds.includes(currentUser.id)) ||
+      null
+    );
+  }, [clans, currentUser]);
+
+  // Helper to resolve player's clanTag from live clans map or stored entry
+  const playerClanMap = useMemo(() => {
+    const map = {};
+    Object.values(clans).forEach((c) => {
+      (c.memberIds || []).forEach((mid) => {
+        map[mid] = { clanId: c.id, clanTag: c.tag };
+      });
+    });
+    return map;
+  }, [clans]);
+
+  // Helper to commit match + per-player current-season leaderboard delta atomically
   const commitMatchUpdate = useCallback(
     (updater) => {
       if (!activeCode || !rooms[activeCode]) return;
@@ -662,55 +855,91 @@ export default function App() {
           const prevEntry = leaderboard[id];
           const nextEntry = nextBoard[id];
           if (!prevEntry || JSON.stringify(prevEntry) !== JSON.stringify(nextEntry)) {
-            syncPlayerStatsToCloud(nextEntry);
+            syncPlayerStatsToCloud(currentSeason.seasonId, nextEntry);
           }
         });
         Object.keys(leaderboard).forEach((id) => {
           if (!(id in nextBoard)) {
-            deletePlayerStatsFromCloud(id);
+            deletePlayerStatsFromCloud(currentSeason.seasonId, id);
           }
         });
       }
     },
-    [activeCode, rooms, leaderboard]
+    [activeCode, rooms, leaderboard, currentSeason.seasonId]
   );
 
   // Ensure a ranked player exists in the leaderboard dictionary
-  const ensureLeaderboardPlayer = useCallback((board, player) => {
-    if (!player || player.isGuest) return board;
-    if (board[player.id]) {
-      if (board[player.id].name !== player.name) {
-        return { ...board, [player.id]: { ...board[player.id], name: player.name } };
+  const ensureLeaderboardPlayer = useCallback(
+    (board, player) => {
+      if (!player || player.isGuest) return board;
+      const liveClan = playerClanMap[player.id];
+      const resolvedClanId = liveClan?.clanId ?? player.clanId ?? null;
+      const resolvedClanTag = liveClan?.clanTag ?? player.clanTag ?? null;
+      if (board[player.id]) {
+        const cur = board[player.id];
+        if (
+          cur.name !== player.name ||
+          (resolvedClanId && cur.clanId !== resolvedClanId) ||
+          (resolvedClanTag && cur.clanTag !== resolvedClanTag)
+        ) {
+          return {
+            ...board,
+            [player.id]: {
+              ...cur,
+              name: player.name,
+              clanId: resolvedClanId || cur.clanId || null,
+              clanTag: resolvedClanTag || cur.clanTag || null,
+            },
+          };
+        }
+        return board;
       }
-      return board;
-    }
-    return { ...board, [player.id]: emptyLeaderboardEntry(player) };
-  }, []);
-
-  // Ensure a ranked player document exists in Firestore without overwriting existing stats
-  const ensurePlayerInCloud = useCallback(async (player) => {
-    if (!player || player.isGuest) return;
-    const cloudEntry = await fetchPlayerStatsFromCloud(player.id);
-    if (cloudEntry) {
-      const merged = {
-        ...cloudEntry,
-        playerId: player.id,
-        name: player.name,
+      return {
+        ...board,
+        [player.id]: emptyLeaderboardEntry({
+          ...player,
+          clanId: resolvedClanId,
+          clanTag: resolvedClanTag,
+        }),
       };
-      setLeaderboard((prev) => ({ ...prev, [player.id]: merged }));
-      if (cloudEntry.name !== player.name) {
-        syncPlayerStatsToCloud(merged);
-      }
-    } else {
-      const created = emptyLeaderboardEntry(player);
-      setLeaderboard((prev) => (prev[player.id] ? prev : { ...prev, [player.id]: created }));
-      await syncPlayerStatsToCloud(created);
-    }
-  }, []);
+    },
+    [playerClanMap]
+  );
 
-  // Keep local profiles + per-player Firestore leaderboard doc synced for a Google user
+  // Ensure a ranked player document exists in the current season without overwriting existing stats
+  const ensurePlayerInCloud = useCallback(
+    async (player) => {
+      if (!player || player.isGuest) return;
+      const cloudEntry = await fetchPlayerStatsFromCloud(currentSeason.seasonId, player.id);
+      if (cloudEntry) {
+        const merged = {
+          ...cloudEntry,
+          playerId: player.id,
+          name: player.name,
+          clanId: player.clanId ?? cloudEntry.clanId ?? null,
+          clanTag: player.clanTag ?? cloudEntry.clanTag ?? null,
+        };
+        setLeaderboard((prev) => ({ ...prev, [player.id]: merged }));
+        if (
+          cloudEntry.name !== player.name ||
+          merged.clanId !== (cloudEntry.clanId ?? null) ||
+          merged.clanTag !== (cloudEntry.clanTag ?? null)
+        ) {
+          syncPlayerStatsToCloud(currentSeason.seasonId, merged);
+        }
+      } else {
+        const created = emptyLeaderboardEntry(player);
+        setLeaderboard((prev) => (prev[player.id] ? prev : { ...prev, [player.id]: created }));
+        await syncPlayerStatsToCloud(currentSeason.seasonId, created);
+      }
+    },
+    [currentSeason.seasonId]
+  );
+
+  // Keep local profiles + per-player Firestore season doc synced for a Google user
   const syncGoogleUserProfile = useCallback(
     async (firebaseUser) => {
+      const existingLocal = profiles.find((p) => p.id === firebaseUser.uid);
       const googleUser = {
         id: firebaseUser.uid,
         name: firebaseUser.displayName || firebaseUser.email,
@@ -718,9 +947,15 @@ export default function App() {
         photoURL: firebaseUser.photoURL || null,
         isGuest: false,
         avatarHue: pickHue(firebaseUser.displayName || 'Player'),
+        clanId: existingLocal?.clanId || null,
+        clanTag: existingLocal?.clanTag || null,
       };
 
-      setCurrentUser(googleUser);
+      setCurrentUser((prev) => ({
+        ...googleUser,
+        clanId: prev?.id === googleUser.id ? prev.clanId || googleUser.clanId : googleUser.clanId,
+        clanTag: prev?.id === googleUser.id ? prev.clanTag || googleUser.clanTag : googleUser.clanTag,
+      }));
       setProfiles((prev) => {
         const idx = prev.findIndex((p) => p.id === googleUser.id);
         if (idx >= 0) {
@@ -736,7 +971,7 @@ export default function App() {
 
       return googleUser;
     },
-    [ensureLeaderboardPlayer, ensurePlayerInCloud]
+    [profiles, ensureLeaderboardPlayer, ensurePlayerInCloud]
   );
 
   // Firebase Google Auth persistence across page refreshes
@@ -1583,16 +1818,24 @@ export default function App() {
     });
   };
 
-  /* -------------------- LEADERBOARD COMPUTATION -------------------- */
+  /* -------------------- LEADERBOARD & CLAN COMPUTATION -------------------- */
+
+  const activeLeaderboard = seasonView === 'previous' ? prevLeaderboard : leaderboard;
+  const activeSeasonInfo = seasonView === 'previous' ? previousSeason : currentSeason;
 
   const rankedRows = useMemo(() => {
-    const entries = Object.values(leaderboard || {});
+    const entries = Object.values(activeLeaderboard || {});
     const sorted = entries
       .map((entry) => {
+        const resolvedTag =
+          (seasonView === 'current' ? playerClanMap[entry.playerId]?.clanTag : null) ||
+          entry.clanTag ||
+          null;
         if (rankFilter === 'snooker') {
           return {
             playerId: entry.playerId,
             name: entry.name,
+            clanTag: resolvedTag,
             points: entry.snooker?.points || 0,
             ballsPotted: entry.snooker?.ballsPotted || 0,
             highestBreak: entry.snooker?.highestBreak || 0,
@@ -1603,6 +1846,7 @@ export default function App() {
           return {
             playerId: entry.playerId,
             name: entry.name,
+            clanTag: resolvedTag,
             points: entry.eightball?.points || 0,
             ballsPotted: entry.eightball?.ballsPotted || 0,
             highestBreak: 0,
@@ -1612,6 +1856,7 @@ export default function App() {
         return {
           playerId: entry.playerId,
           name: entry.name,
+          clanTag: resolvedTag,
           points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
           ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
           highestBreak: entry.snooker?.highestBreak || 0,
@@ -1643,20 +1888,248 @@ export default function App() {
       lastRank = numericRank;
       return { ...row, rank: numericRank, displayRank: numericRank, isTied: Boolean(sameAsPrev) };
     });
-  }, [leaderboard, rankFilter]);
+  }, [activeLeaderboard, rankFilter, seasonView, playerClanMap]);
 
   const currentUserRank = useMemo(() => {
     if (!currentUser || currentUser.isGuest) return null;
-    const found = rankedRows.find((r) => r.playerId === currentUser.id);
-    if (!found) return null;
-    return found;
-  }, [rankedRows, currentUser]);
+    const entries = Object.values(leaderboard || {});
+    const sorted = entries
+      .map((entry) => ({
+        playerId: entry.playerId,
+        name: entry.name,
+        points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
+        ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
+        highestBreak: entry.snooker?.highestBreak || 0,
+        strikes: (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0),
+      }))
+      .sort(
+        (a, b) =>
+          b.points - a.points ||
+          b.ballsPotted - a.ballsPotted ||
+          b.highestBreak - a.highestBreak ||
+          a.strikes - b.strikes ||
+          a.name.localeCompare(b.name)
+      );
+    const idx = sorted.findIndex((r) => r.playerId === currentUser.id);
+    if (idx === -1) return null;
+    const row = sorted[idx];
+    return { ...row, rank: row.points > 0 ? idx + 1 : null };
+  }, [leaderboard, currentUser]);
 
-  const handleClearLeaderboard = async () => {
-    setLeaderboard({});
-    setConfirmResetRanks(false);
-    await clearLeaderboardInCloud();
-    showToast('Leaderboard rankings cleared', 'info');
+  // Live Clan Leaderboard summing current season stats across each clan's members
+  const clanRankedRows = useMemo(() => {
+    const sorted = Object.values(clans || {})
+      .map((clan) => {
+        const memberIds = Array.isArray(clan.memberIds) ? clan.memberIds : [];
+        let points = 0;
+        let ballsPotted = 0;
+        let highestBreak = 0;
+        let strikes = 0;
+
+        memberIds.forEach((mid) => {
+          const entry = leaderboard[mid];
+          if (!entry) return;
+          points += (entry.snooker?.points || 0) + (entry.eightball?.points || 0);
+          ballsPotted += (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0);
+          if ((entry.snooker?.highestBreak || 0) > highestBreak) {
+            highestBreak = entry.snooker.highestBreak;
+          }
+          strikes += (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0);
+        });
+
+        return {
+          ...clan,
+          memberCount: memberIds.length,
+          points,
+          ballsPotted,
+          highestBreak,
+          strikes,
+        };
+      })
+      .sort(
+        (a, b) =>
+          b.points - a.points ||
+          b.ballsPotted - a.ballsPotted ||
+          b.highestBreak - a.highestBreak ||
+          a.strikes - b.strikes ||
+          a.name.localeCompare(b.name)
+      );
+
+    let lastRank = 0;
+    return sorted.map((row, idx) => {
+      if (row.points <= 0) {
+        return { ...row, rank: null, displayRank: '—' };
+      }
+      const prev = idx > 0 ? sorted[idx - 1] : null;
+      const sameAsPrev =
+        prev &&
+        prev.points === row.points &&
+        prev.ballsPotted === row.ballsPotted &&
+        prev.highestBreak === row.highestBreak &&
+        prev.strikes === row.strikes;
+      const numericRank = sameAsPrev ? lastRank : idx + 1;
+      lastRank = numericRank;
+      return { ...row, rank: numericRank, displayRank: numericRank };
+    });
+  }, [clans, leaderboard]);
+
+  /* -------------------- CLAN ACTIONS -------------------- */
+
+  const updatePlayerClanFields = useCallback(
+    async (player, clanId, clanTag) => {
+      if (!player || player.isGuest) return;
+      const updatedUser = { ...player, clanId: clanId || null, clanTag: clanTag || null };
+      setCurrentUser((prev) => (prev?.id === player.id ? { ...prev, clanId: updatedUser.clanId, clanTag: updatedUser.clanTag } : prev));
+      setProfiles((prev) =>
+        prev.map((p) => (p.id === player.id ? { ...p, clanId: updatedUser.clanId, clanTag: updatedUser.clanTag } : p))
+      );
+      setLeaderboard((prev) => {
+        const base = prev[player.id] || emptyLeaderboardEntry(updatedUser);
+        const nextEntry = { ...base, clanId: updatedUser.clanId, clanTag: updatedUser.clanTag };
+        syncPlayerStatsToCloud(currentSeason.seasonId, nextEntry);
+        return { ...prev, [player.id]: nextEntry };
+      });
+    },
+    [currentSeason.seasonId]
+  );
+
+  const handleCreateClan = async (e) => {
+    e.preventDefault();
+    if (!currentUser || currentUser.isGuest) {
+      showToast('Sign in with a ranked account to create a clan', 'warning');
+      return;
+    }
+    if (myClan) {
+      showToast(`Leave [${myClan.tag}] before creating a new clan`, 'warning');
+      return;
+    }
+    const cleanName = clanNameInput.trim().slice(0, 28);
+    const cleanTag = clanTagInput
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 4);
+
+    if (cleanName.length < 2) {
+      showToast('Enter a clan name (at least 2 characters)', 'warning');
+      return;
+    }
+    if (cleanTag.length < 2 || cleanTag.length > 4) {
+      showToast('Clan tag must be 2–4 letters or digits', 'warning');
+      return;
+    }
+
+    const clanId = `clan-${slugifyName(cleanName) || 'club'}-${Date.now().toString(36)}`;
+    const code = generateClanCode(clans);
+    const newClan = {
+      id: clanId,
+      name: cleanName,
+      tag: cleanTag,
+      code,
+      ownerId: currentUser.id,
+      ownerName: currentUser.name,
+      memberIds: [currentUser.id],
+      createdAt: Date.now(),
+    };
+
+    setClans((prev) => ({ ...prev, [clanId]: newClan }));
+    await syncClanToCloud(newClan);
+    await updatePlayerClanFields(currentUser, clanId, cleanTag);
+    setClanNameInput('');
+    setClanTagInput('');
+    showToast(`Clan [${cleanTag}] ${cleanName} created!`, 'success');
+  };
+
+  const handleJoinClan = async (e) => {
+    e.preventDefault();
+    if (!currentUser || currentUser.isGuest) {
+      showToast('Sign in with a ranked account to join a clan', 'warning');
+      return;
+    }
+    if (myClan) {
+      showToast(`Leave [${myClan.tag}] before joining another clan`, 'warning');
+      return;
+    }
+    const cleanCode = joinClanCodeInput
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 6);
+    if (cleanCode.length !== 6) {
+      showToast('Enter a valid 6-character invite code', 'warning');
+      return;
+    }
+    const target = Object.values(clans).find((c) => (c.code || '').toUpperCase() === cleanCode);
+    if (!target) {
+      showToast(`No clan found with code ${cleanCode}`, 'error');
+      return;
+    }
+
+    setClans((prev) => ({
+      ...prev,
+      [target.id]: {
+        ...target,
+        memberIds: target.memberIds.includes(currentUser.id)
+          ? target.memberIds
+          : [...target.memberIds, currentUser.id],
+      },
+    }));
+    await addClanMemberInCloud(target.id, currentUser.id);
+    await updatePlayerClanFields(currentUser, target.id, target.tag);
+    setJoinClanCodeInput('');
+    showToast(`Joined [${target.tag}] ${target.name}!`, 'success');
+  };
+
+  const handleLeaveClan = async () => {
+    if (!myClan || !currentUser) return;
+    const remaining = (myClan.memberIds || []).filter((id) => id !== currentUser.id);
+    const isSoleOwner = myClan.ownerId === currentUser.id && remaining.length === 0;
+
+    if (isSoleOwner) {
+      setClans((prev) => {
+        const next = { ...prev };
+        delete next[myClan.id];
+        return next;
+      });
+      await deleteClanFromCloud(myClan.id);
+      await updatePlayerClanFields(currentUser, null, null);
+      setConfirmLeaveClan(false);
+      showToast(`Disbanded [${myClan.tag}] ${myClan.name}`, 'info');
+      return;
+    }
+
+    const extraPatch = {};
+    if (myClan.ownerId === currentUser.id && remaining.length > 0) {
+      const nextOwnerId = remaining[0];
+      const nextOwnerName =
+        leaderboard[nextOwnerId]?.name ||
+        profiles.find((p) => p.id === nextOwnerId)?.name ||
+        'Clan Member';
+      extraPatch.ownerId = nextOwnerId;
+      extraPatch.ownerName = nextOwnerName;
+    }
+
+    setClans((prev) => ({
+      ...prev,
+      [myClan.id]: {
+        ...prev[myClan.id],
+        memberIds: remaining,
+        ...extraPatch,
+      },
+    }));
+    await removeClanMemberInCloud(myClan.id, currentUser.id, extraPatch);
+    await updatePlayerClanFields(currentUser, null, null);
+    setConfirmLeaveClan(false);
+    showToast(`Left [${myClan.tag}] ${myClan.name}`, 'info');
+  };
+
+  const handleCopyClanCode = async (codeToCopy) => {
+    const ok = await copyToClipboard(codeToCopy);
+    if (ok) {
+      setCopiedClanCode(true);
+      showToast(`Copied clan invite code: ${codeToCopy}`, 'success');
+      setTimeout(() => setCopiedClanCode(false), 1800);
+    } else {
+      showToast(`Invite code: ${codeToCopy}`, 'info');
+    }
   };
 
   /* -------------------- COMPUTED SNOOKER / POOL VALUES -------------------- */
@@ -1682,6 +2155,7 @@ export default function App() {
     { id: 'lobby', label: 'Lobby', icon: Users, badge: activeMatch ? activeMatch.code : null },
     { id: 'play', label: 'Play', icon: Play, dot: activeMatch?.status === 'live' },
     { id: 'ranks', label: 'Ranks', icon: Trophy },
+    { id: 'clans', label: 'Clans', icon: Shield },
   ];
 
   /* ==========================================================================
@@ -1727,7 +2201,7 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
-                  className={`relative flex items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-all ${
+                  className={`relative flex items-center gap-2 rounded-lg px-3 lg:px-4 py-2 text-sm font-semibold transition-all whitespace-nowrap ${
                     active
                       ? 'bg-felt text-white shadow-sm ring-1 ring-emerald-400/35'
                       : 'text-slate-300 hover:bg-club-elevated hover:text-white'
@@ -3003,8 +3477,59 @@ export default function App() {
 
         {/* ======================== TAB: RANKS (PUBLIC LEADERBOARD) ======================== */}
         {tab === 'ranks' && (
-          <div className="space-y-5">
-            <section className="felt-surface rounded-2xl border border-emerald-500/35 p-5 sm:p-6 shadow-felt">
+          <div className="space-y-4 sm:space-y-5">
+            {/* Compact Season Banner (25th-to-24th automatic cycle) */}
+            <section className="rounded-2xl border border-gold/35 bg-gradient-to-r from-amber-500/10 via-club-surface to-emerald-500/10 p-3.5 sm:px-5 sm:py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-gold/40 bg-gold/15 text-gold">
+                  <Calendar className="h-4 w-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-display text-lg font-bold text-white leading-tight">
+                      Season: {activeSeasonInfo.label}
+                    </span>
+                    <span className="rounded-full border border-white/15 bg-slate-900/70 px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-amber-300">
+                      {seasonView === 'current'
+                        ? `Resets in ${currentSeason.daysLeft} ${currentSeason.daysLeft === 1 ? 'day' : 'days'}`
+                        : 'Archived'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {seasonView === 'current'
+                      ? 'Auto-resets every 25th of the month. Past seasons stay archived.'
+                      : `Viewing archived standings from ${previousSeason.label}.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="inline-flex rounded-xl border border-white/15 bg-[#0b1120]/75 p-1 self-start sm:self-center shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setSeasonView('current')}
+                  className={`rounded-lg px-3 py-1.5 text-[11px] font-bold transition-all whitespace-nowrap ${
+                    seasonView === 'current'
+                      ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Current Season
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSeasonView('previous')}
+                  className={`rounded-lg px-3 py-1.5 text-[11px] font-bold transition-all whitespace-nowrap ${
+                    seasonView === 'previous'
+                      ? 'bg-gold text-slate-950 shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  Previous Season
+                </button>
+              </div>
+            </section>
+
+            <section className="felt-surface rounded-2xl border border-emerald-500/35 p-4 sm:p-6 shadow-felt">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
@@ -3012,7 +3537,7 @@ export default function App() {
                   </p>
                   <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-white flex items-center gap-2.5 flex-wrap">
                     <span>Club Leaderboard</span>
-                    {cloudSyncLive && (
+                    {cloudSyncLive && seasonView === 'current' && (
                       <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
                         <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
                         Live
@@ -3076,7 +3601,14 @@ export default function App() {
                           {isFirst ? <Crown className="h-6 w-6" /> : `#${row.rank}`}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="truncate font-bold text-white">{row.name}</div>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="truncate font-bold text-white">{row.name}</span>
+                            {row.clanTag && (
+                              <span className="shrink-0 rounded border border-gold/40 bg-gold/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold">
+                                [{row.clanTag}]
+                              </span>
+                            )}
+                          </div>
                           <div className="font-mono text-xs text-slate-300">
                             <span className={isFirst ? 'text-gold font-bold' : 'text-emerald-300 font-bold'}>
                               {row.points} pts
@@ -3095,18 +3627,24 @@ export default function App() {
               {rankedRows.length === 0 ? (
                 <div className="p-10 text-center space-y-3">
                   <Trophy className="mx-auto h-10 w-10 text-slate-600" />
-                  <h2 className="font-display text-2xl font-bold text-white">No Ranked Players Yet</h2>
+                  <h2 className="font-display text-2xl font-bold text-white">
+                    {seasonView === 'previous' ? 'No Archived Entries' : 'No Ranked Players Yet'}
+                  </h2>
                   <p className="mx-auto max-w-sm text-sm text-slate-400">
-                    Sign in with a player name and pot balls in a live match to appear on the Public Leaderboard. Guests stay unranked.
+                    {seasonView === 'previous'
+                      ? `No ranked stats were recorded during ${previousSeason.label}.`
+                      : 'Sign in with a player name and pot balls in a live match to appear on this season leaderboard. Guests stay unranked.'}
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => setShowAuthModal(true)}
-                    className="inline-flex items-center gap-2 rounded-xl bg-felt-bright px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
-                  >
-                    <User className="h-4 w-4" />
-                    Sign In / Add Player
-                  </button>
+                  {seasonView === 'current' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAuthModal(true)}
+                      className="inline-flex items-center gap-2 rounded-xl bg-felt-bright px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-500 transition-colors"
+                    >
+                      <User className="h-4 w-4" />
+                      Sign In / Add Player
+                    </button>
+                  )}
                 </div>
               ) : (
                 <>
@@ -3140,8 +3678,13 @@ export default function App() {
                           </span>
                           <Avatar name={row.name} hue={pickHue(row.name)} size="sm" />
                           <div className="min-w-0">
-                            <div className="font-bold text-sm text-white flex items-center gap-1.5">
+                            <div className="font-bold text-sm text-white flex items-center gap-1.5 flex-wrap">
                               <span className="truncate">{row.name}</span>
+                              {row.clanTag && (
+                                <span className="shrink-0 rounded border border-gold/40 bg-gold/10 px-1 py-0.5 font-mono text-[9px] font-bold text-gold">
+                                  [{row.clanTag}]
+                                </span>
+                              )}
                               {isMe && (
                                 <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
                                   You
@@ -3238,8 +3781,13 @@ export default function App() {
                             <div className="flex items-center gap-2.5">
                               <Avatar name={row.name} hue={pickHue(row.name)} size="sm" />
                               <div className="min-w-0">
-                                <div className="font-bold text-white flex items-center gap-1.5">
+                                <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
                                   <span className="truncate">{row.name}</span>
+                                  {row.clanTag && (
+                                    <span className="shrink-0 rounded border border-gold/40 bg-gold/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold">
+                                      [{row.clanTag}]
+                                    </span>
+                                  )}
                                   {isMe && (
                                     <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
                                       You
@@ -3280,50 +3828,457 @@ export default function App() {
                 </>
               )}
 
-              {/* Footer Disclaimer + Inline Clear Confirmation */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-club-border bg-[#0b1120]/60 px-4 py-3 text-xs text-slate-400">
+              {/* Footer Scoring Rules Disclaimer */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-club-border bg-[#0b1120]/60 px-4 py-3 text-xs text-slate-400">
                 <span>
                   Snooker: exact ball value (+1 to +7) &amp; highest break · 8-Ball: +1 object ball, +5 8-ball win.
                 </span>
-                {rankedRows.length > 0 && (
-                  !confirmResetRanks ? (
+                <span className="font-mono text-[11px] text-emerald-300/80">
+                  Auto-resets monthly on the 25th
+                </span>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {/* ======================== TAB: CLANS ======================== */}
+        {tab === 'clans' && (
+          <div className="space-y-4 sm:space-y-5">
+            <section className="felt-surface rounded-2xl border border-emerald-500/35 p-4 sm:p-6 shadow-felt">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
+                    Squads &amp; Rivalry · {currentSeason.label}
+                  </p>
+                  <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-white flex items-center gap-2.5 flex-wrap">
+                    <span>Club Clans</span>
+                    {cloudSyncLive && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+                        Live
+                      </span>
+                    )}
+                  </h1>
+                  <p className="mt-1 text-xs text-emerald-100/80">
+                    Create or join a clan to pool your current season stats on the live Clan Leaderboard.
+                  </p>
+                </div>
+                <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-[#0b1120]/70 px-3 py-2 font-mono text-xs font-bold text-slate-200 self-start">
+                  <Shield className="h-4 w-4 text-gold" />
+                  {clanRankedRows.length} {clanRankedRows.length === 1 ? 'Clan' : 'Clans'}
+                </span>
+              </div>
+            </section>
+
+            {/* User Clan Section */}
+            {!currentUser || currentUser.isGuest ? (
+              <section className="rounded-2xl border border-club-border bg-club-surface p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="space-y-1">
+                  <h2 className="font-display text-2xl font-bold text-white">Sign In to Join a Clan</h2>
+                  <p className="text-xs sm:text-sm text-slate-400">
+                    Guest players can browse the Clan Leaderboard below. Sign in with Google or a ranked profile to create or join a clan.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAuthModal(true)}
+                  className="shrink-0 inline-flex items-center justify-center gap-2 rounded-xl bg-gold px-5 py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-95 transition-all"
+                >
+                  <User className="h-4 w-4" />
+                  Sign In
+                </button>
+              </section>
+            ) : myClan ? (
+              <section className="rounded-2xl border border-gold/45 bg-club-surface p-4 sm:p-6 shadow-xl space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5 min-w-0">
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-gold/50 bg-gold/15 font-mono text-sm font-extrabold text-gold">
+                      {myClan.tag}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">
+                          My Clan
+                        </span>
+                        {myClan.ownerId === currentUser.id && (
+                          <span className="inline-flex items-center gap-1 rounded bg-gold/15 px-1.5 py-0.5 text-[10px] font-bold text-gold">
+                            <Crown className="h-3 w-3" /> Owner
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="font-display text-2xl sm:text-3xl font-extrabold text-white truncate">
+                        {myClan.name}{' '}
+                        <span className="font-mono text-lg font-bold text-gold">[{myClan.tag}]</span>
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        {myClan.memberIds.length} {myClan.memberIds.length === 1 ? 'member' : 'members'} · Owner: {myClan.ownerName}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Invite Code + Copy */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-2 rounded-xl border border-club-border bg-[#0b1120] px-3 py-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Code
+                      </span>
+                      <span className="font-mono text-base sm:text-lg font-extrabold tracking-[0.18em] text-gold">
+                        {myClan.code}
+                      </span>
+                    </div>
                     <button
                       type="button"
-                      onClick={() => setConfirmResetRanks(true)}
-                      className="inline-flex items-center gap-1 text-slate-400 hover:text-amber-300 transition-colors font-semibold"
+                      onClick={() => handleCopyClanCode(myClan.code)}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-gold/50 bg-gold/15 px-3.5 py-2.5 text-xs font-bold text-gold hover:bg-gold/25 active:scale-95 transition-all"
                     >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Clear Rankings
+                      {copiedClanCode ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                      {copiedClanCode ? 'Copied!' : 'Copy Code'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Members chips + Leave/Disband */}
+                <div className="pt-3 border-t border-club-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {myClan.memberIds.map((mid) => {
+                      const memberName =
+                        leaderboard[mid]?.name ||
+                        profiles.find((p) => p.id === mid)?.name ||
+                        (mid === currentUser.id ? currentUser.name : 'Member');
+                      return (
+                        <span
+                          key={mid}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-club-border bg-club-card px-2.5 py-1 text-xs font-semibold text-slate-200"
+                        >
+                          {mid === myClan.ownerId && <Crown className="h-3 w-3 text-gold" />}
+                          <span>{memberName}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {!confirmLeaveClan ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLeaveClan(true)}
+                      className="self-start sm:self-center inline-flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-bold text-rose-300 hover:bg-rose-500/20 transition-colors shrink-0"
+                    >
+                      {myClan.ownerId === currentUser.id && myClan.memberIds.length === 1 ? (
+                        <>
+                          <Trash2 className="h-3.5 w-3.5" />
+                          Disband Clan
+                        </>
+                      ) : (
+                        <>
+                          <LogOut className="h-3.5 w-3.5" />
+                          Leave Clan
+                        </>
+                      )}
                     </button>
                   ) : (
-                    <div className="flex items-center gap-2">
-                      <span className="text-amber-300 font-semibold">Clear all ranks?</span>
+                    <div className="flex items-center gap-2 self-start sm:self-center shrink-0">
+                      <span className="text-xs font-semibold text-amber-300">
+                        {myClan.ownerId === currentUser.id && myClan.memberIds.length === 1
+                          ? 'Disband clan?'
+                          : 'Leave clan?'}
+                      </span>
                       <button
                         type="button"
-                        onClick={handleClearLeaderboard}
-                        className="rounded-md bg-rose-500/80 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-rose-500"
+                        onClick={handleLeaveClan}
+                        className="rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-400"
                       >
                         Confirm
                       </button>
                       <button
                         type="button"
-                        onClick={() => setConfirmResetRanks(false)}
-                        className="rounded-md bg-slate-700 px-2.5 py-1 text-[11px] font-bold text-slate-200 hover:bg-slate-600"
+                        onClick={() => setConfirmLeaveClan(false)}
+                        className="rounded-lg bg-slate-700 px-3 py-1.5 text-xs font-bold text-slate-200 hover:bg-slate-600"
                       >
                         Cancel
                       </button>
                     </div>
-                  )
-                )}
+                  )}
+                </div>
+              </section>
+            ) : (
+              <div className="grid gap-4 md:grid-cols-2 min-w-0">
+                {/* Create Clan Card */}
+                <form
+                  onSubmit={handleCreateClan}
+                  className="min-w-0 rounded-2xl border border-club-border bg-club-surface p-4 sm:p-5 space-y-3.5 shadow-xl"
+                >
+                  <div>
+                    <h2 className="font-display text-2xl font-bold text-white">Create Clan</h2>
+                    <p className="text-xs text-slate-400">
+                      Start a squad with a unique 6-character invite code.
+                    </p>
+                  </div>
+                  <div className="space-y-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Clan Name
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={28}
+                        value={clanNameInput}
+                        onChange={(e) => setClanNameInput(e.target.value)}
+                        placeholder="e.g. Cue Masters"
+                        className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Tag (2–4 characters)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={4}
+                        value={clanTagInput}
+                        onChange={(e) =>
+                          setClanTagInput(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4))
+                        }
+                        placeholder="e.g. CM"
+                        className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-2.5 font-mono text-sm font-bold uppercase tracking-widest text-gold placeholder:text-slate-500 focus:border-gold focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-felt-bright py-3 text-sm font-extrabold text-white hover:bg-emerald-500 active:scale-[0.99] transition-all"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Create Clan
+                  </button>
+                </form>
+
+                {/* Join Clan Card */}
+                <form
+                  onSubmit={handleJoinClan}
+                  className="min-w-0 rounded-2xl border border-club-border bg-club-surface p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-xl"
+                >
+                  <div className="space-y-3.5">
+                    <div>
+                      <h2 className="font-display text-2xl font-bold text-white">Join Clan</h2>
+                      <p className="text-xs text-slate-400">
+                        Enter a 6-character invite code from your clan owner.
+                      </p>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                        Invite Code
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={6}
+                        size={6}
+                        value={joinClanCodeInput}
+                        onChange={(e) =>
+                          setJoinClanCodeInput(
+                            e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6)
+                          )
+                        }
+                        placeholder="XXXXXX"
+                        className="w-full min-w-0 rounded-xl border border-club-border bg-[#0b1120] px-3.5 py-3 text-center font-mono text-xl font-bold uppercase tracking-[0.25em] text-gold placeholder:text-slate-600 focus:border-gold focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gold py-3 text-sm font-extrabold text-slate-950 hover:bg-gold-bright active:scale-[0.99] transition-all"
+                  >
+                    <Shield className="h-4 w-4" />
+                    Join Clan
+                  </button>
+                </form>
               </div>
+            )}
+
+            {/* Live Clan Leaderboard */}
+            <section className="rounded-2xl border border-club-border bg-club-surface overflow-hidden shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-club-border bg-[#0b1120]/70 px-4 py-3">
+                <h2 className="font-display text-xl font-bold text-white flex items-center gap-2">
+                  <Trophy className="h-4 w-4 text-gold" />
+                  Clan Leaderboard ({currentSeason.label})
+                </h2>
+                <span className="text-[11px] font-mono text-slate-400">
+                  Summed current season stats
+                </span>
+              </div>
+
+              {clanRankedRows.length === 0 ? (
+                <div className="p-10 text-center space-y-2">
+                  <Shield className="mx-auto h-9 w-9 text-slate-600" />
+                  <p className="font-display text-xl font-bold text-white">No Clans Created Yet</p>
+                  <p className="text-xs text-slate-400">
+                    Be the first player to create a clan and compete on the live club board.
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* Mobile Cards (< 640px) */}
+                  <div className="sm:hidden divide-y divide-club-border/60">
+                    {clanRankedRows.map((clan) => {
+                      const isMyClan = myClan?.id === clan.id;
+                      return (
+                        <div
+                          key={clan.id}
+                          className={`p-3.5 space-y-2.5 ${
+                            isMyClan ? 'bg-emerald-500/10' : clan.rank === 1 ? 'bg-gold/[0.06]' : ''
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2.5">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <span
+                                className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-xs font-extrabold ${
+                                  clan.rank === 1
+                                    ? 'bg-gold text-slate-950'
+                                    : clan.rank === 2
+                                      ? 'bg-slate-300/90 text-slate-950'
+                                      : clan.rank === 3
+                                        ? 'bg-amber-700/90 text-white'
+                                        : clan.rank === null
+                                          ? 'bg-slate-800/80 text-slate-500'
+                                          : 'bg-club-elevated text-slate-300'
+                                }`}
+                              >
+                                {clan.displayRank}
+                              </span>
+                              <div className="min-w-0">
+                                <div className="font-bold text-sm text-white flex items-center gap-1.5 flex-wrap">
+                                  <span className="truncate">{clan.name}</span>
+                                  <span className="shrink-0 rounded border border-gold/40 bg-gold/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold">
+                                    [{clan.tag}]
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {clan.memberCount} {clan.memberCount === 1 ? 'member' : 'members'}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0">
+                              <div
+                                className={`font-mono text-lg font-extrabold leading-none tabular-nums ${
+                                  clan.rank === 1 ? 'text-gold' : 'text-white'
+                                }`}
+                              >
+                                {clan.points}
+                              </div>
+                              <div className="text-[10px] font-semibold uppercase text-slate-400">pts</div>
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-3 gap-2 rounded-lg bg-[#0b1120]/65 px-2.5 py-1.5 text-center text-[11px]">
+                            <div>
+                              <div className="text-[10px] uppercase text-slate-400">Potted</div>
+                              <div className="font-mono font-bold text-slate-200 tabular-nums">{clan.ballsPotted}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] uppercase text-slate-400">High Break</div>
+                              <div className="font-mono font-bold text-emerald-300 tabular-nums">{clan.highestBreak}</div>
+                            </div>
+                            <div>
+                              <div className="text-[10px] uppercase text-slate-400">Strikes</div>
+                              <div className="font-mono font-bold text-amber-300 tabular-nums">{clan.strikes}</div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop / Tablet Table (>= 640px) */}
+                  <div className="hidden sm:block overflow-x-auto">
+                    <table className="w-full text-left border-collapse min-w-[540px]">
+                      <thead>
+                        <tr className="border-b border-club-border bg-[#0b1120]/50 text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                          <th className="py-3 pl-4 pr-2 w-16">Rank</th>
+                          <th className="py-3 px-3">Clan</th>
+                          <th className="py-3 px-3 text-right">Members</th>
+                          <th className="py-3 px-3 text-right">Points</th>
+                          <th className="py-3 px-3 text-right">Balls Potted</th>
+                          <th className="py-3 px-3 text-right">High Break</th>
+                          <th className="py-3 pl-3 pr-4 text-right">Strikes</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-club-border/60">
+                        {clanRankedRows.map((clan) => {
+                          const isMyClan = myClan?.id === clan.id;
+                          return (
+                            <tr
+                              key={clan.id}
+                              className={`transition-colors ${
+                                isMyClan
+                                  ? 'bg-emerald-500/10'
+                                  : clan.rank === 1
+                                    ? 'bg-gold/[0.06]'
+                                    : 'hover:bg-club-card/70'
+                              }`}
+                            >
+                              <td className="py-3.5 pl-4 pr-2">
+                                <span
+                                  className={`inline-flex h-7 w-7 items-center justify-center rounded-lg font-mono text-xs font-extrabold ${
+                                    clan.rank === 1
+                                      ? 'bg-gold text-slate-950'
+                                      : clan.rank === 2
+                                        ? 'bg-slate-300/90 text-slate-950'
+                                        : clan.rank === 3
+                                          ? 'bg-amber-700/90 text-white'
+                                          : clan.rank === null
+                                            ? 'bg-slate-800/80 text-slate-500'
+                                            : 'bg-club-elevated text-slate-300'
+                                  }`}
+                                >
+                                  {clan.displayRank}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-3">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-bold text-white">{clan.name}</span>
+                                  <span className="rounded border border-gold/40 bg-gold/10 px-1.5 py-0.5 font-mono text-[10px] font-bold text-gold">
+                                    [{clan.tag}]
+                                  </span>
+                                  {isMyClan && (
+                                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                                      Mine
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-3 text-right font-mono text-sm text-slate-300 tabular-nums">
+                                {clan.memberCount}
+                              </td>
+                              <td
+                                className={`py-3.5 px-3 text-right font-mono text-base font-extrabold tabular-nums ${
+                                  clan.rank === 1 ? 'text-gold' : 'text-white'
+                                }`}
+                              >
+                                {clan.points}
+                              </td>
+                              <td className="py-3.5 px-3 text-right font-mono text-sm text-slate-300 tabular-nums">
+                                {clan.ballsPotted}
+                              </td>
+                              <td className="py-3.5 px-3 text-right font-mono text-sm text-emerald-300 tabular-nums">
+                                {clan.highestBreak}
+                              </td>
+                              <td className="py-3.5 pl-3 pr-4 text-right font-mono text-sm tabular-nums text-amber-300">
+                                {clan.strikes}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
             </section>
           </div>
         )}
       </main>
 
-      {/* Fixed Bottom Navigation Bar (Mobile) */}
+      {/* Fixed Bottom Navigation Bar (Mobile — 5 compact tabs fitting cleanly on 360px) */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 border-t border-club-border bg-[#0b1120]/95 backdrop-blur-md pb-safe">
-        <div className="grid grid-cols-4 px-2 pt-1.5">
+        <div className="grid grid-cols-5 px-1 pt-1.5">
           {navItems.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -3332,18 +4287,18 @@ export default function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id)}
-                className={`relative flex flex-col items-center justify-center gap-1 rounded-xl py-2 text-[11px] font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-gold/50 ${
+                className={`relative flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 px-0.5 text-[10px] font-bold transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-gold/50 min-w-0 ${
                   active ? 'text-gold' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
                 <div className="relative">
-                  <Icon className="h-5 w-5" />
+                  <Icon className="h-[18px] w-[18px]" />
                   {item.dot && (
                     <span className="absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
                   )}
                 </div>
-                <span>{item.label}</span>
-                {active && <span className="absolute top-0 h-0.5 w-8 rounded-full bg-gold" />}
+                <span className="truncate max-w-full">{item.label}</span>
+                {active && <span className="absolute top-0 h-0.5 w-7 rounded-full bg-gold" />}
               </button>
             );
           })}
