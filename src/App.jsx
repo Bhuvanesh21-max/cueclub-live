@@ -13,6 +13,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Share2,
   ShieldAlert,
   Sparkles,
   Trophy,
@@ -22,7 +23,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { doc, getDoc, onSnapshot, setDoc } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, onSnapshot, setDoc } from 'firebase/firestore';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { auth, db, googleProvider } from './firebase';
 
@@ -85,12 +86,41 @@ async function syncRoomToCloud(code, matchData) {
   }
 }
 
-async function syncLeaderboardToCloud(board) {
-  if (!board) return;
+async function syncPlayerStatsToCloud(playerEntry) {
+  if (!playerEntry?.playerId) return;
   try {
-    await setDoc(doc(db, 'meta', 'leaderboard'), { entries: board }, { merge: true });
+    await setDoc(doc(db, 'leaderboard', playerEntry.playerId), playerEntry, { merge: true });
   } catch (err) {
-    console.error('Failed to sync leaderboard to Firestore:', err);
+    console.error('Failed to sync player stats to Firestore:', err);
+  }
+}
+
+async function deletePlayerStatsFromCloud(playerId) {
+  if (!playerId) return;
+  try {
+    await deleteDoc(doc(db, 'leaderboard', playerId));
+  } catch (err) {
+    console.error('Failed to delete player stats from Firestore:', err);
+  }
+}
+
+async function clearLeaderboardInCloud() {
+  try {
+    const snap = await getDocs(collection(db, 'leaderboard'));
+    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
+  } catch (err) {
+    console.error('Failed to clear Firestore leaderboard:', err);
+  }
+}
+
+async function fetchPlayerStatsFromCloud(playerId) {
+  if (!playerId) return null;
+  try {
+    const snap = await getDoc(doc(db, 'leaderboard', playerId));
+    return snap.exists() ? snap.data() : null;
+  } catch (err) {
+    console.error('Failed to fetch player stats from Firestore:', err);
+    return null;
   }
 }
 
@@ -102,6 +132,16 @@ async function fetchRoomFromCloud(code) {
   } catch (err) {
     console.error('Failed to fetch room from Firestore:', err);
     return null;
+  }
+}
+
+function triggerHaptic(pattern) {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(pattern);
+    }
+  } catch {
+    // Ignore vibration errors on unsupported devices
   }
 }
 
@@ -401,12 +441,12 @@ function Toast({ toast, onDismiss }) {
     <div
       role="status"
       aria-live="polite"
-      className={`animate-toast-in fixed left-1/2 bottom-24 md:bottom-6 z-50 flex items-center gap-2.5 rounded-xl border px-4 py-2.5 shadow-2xl backdrop-blur-md max-w-[92vw] ${
+      className={`animate-toast-in fixed left-1/2 bottom-24 md:bottom-6 z-50 flex items-center gap-2.5 rounded-xl border px-4 py-2.5 shadow-2xl backdrop-blur-md w-[calc(100vw-24px)] sm:w-auto max-w-[92vw] sm:max-w-md ${
         tones[toast.tone] || tones.info
       }`}
     >
       <Icon className="h-4 w-4 shrink-0" />
-      <span className="text-sm font-semibold leading-snug">{toast.message}</span>
+      <span className="flex-1 text-sm font-semibold leading-snug">{toast.message}</span>
       <button
         type="button"
         onClick={onDismiss}
@@ -450,6 +490,7 @@ export default function App() {
   // Leaderboard filter & inline reset confirmation
   const [rankFilter, setRankFilter] = useState('overall'); // 'overall' | 'snooker' | 'eightball'
   const [confirmResetRanks, setConfirmResetRanks] = useState(false);
+  const [cloudSyncLive, setCloudSyncLive] = useState(false);
 
   // Score animation cue
   const [scorePulseTeam, setScorePulseTeam] = useState(null);
@@ -503,21 +544,65 @@ export default function App() {
     CueClubStore.setActiveMatchCode(activeCode);
   }, [activeCode]);
 
-  // Real-time Firestore listener: public leaderboard
+  // Real-time Firestore listener: per-player public leaderboard collection
   useEffect(() => {
     const unsubscribe = onSnapshot(
-      doc(db, 'meta', 'leaderboard'),
+      collection(db, 'leaderboard'),
       (snap) => {
-        if (snap.exists() && snap.data()?.entries) {
-          setLeaderboard(snap.data().entries);
-        }
+        const nextBoard = {};
+        snap.forEach((docSnap) => {
+          const data = docSnap.data();
+          if (data) {
+            nextBoard[docSnap.id] = {
+              playerId: data.playerId || docSnap.id,
+              name: data.name || 'Player',
+              snooker: {
+                points: data.snooker?.points || 0,
+                ballsPotted: data.snooker?.ballsPotted || 0,
+                highestBreak: data.snooker?.highestBreak || 0,
+                strikes: data.snooker?.strikes || 0,
+              },
+              eightball: {
+                points: data.eightball?.points || 0,
+                ballsPotted: data.eightball?.ballsPotted || 0,
+                strikes: data.eightball?.strikes || 0,
+              },
+            };
+          }
+        });
+        setLeaderboard(nextBoard);
+        setCloudSyncLive(true);
       },
       (err) => {
         console.error('Firestore leaderboard listener error:', err);
+        setCloudSyncLive(false);
       }
     );
     return () => unsubscribe();
   }, []);
+
+  // Auto-join room when app loads with ?room=XXXX in URL
+  const autoJoinedRoomRef = useRef(false);
+  useEffect(() => {
+    if (autoJoinedRoomRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const code = (params.get('room') || '').replace(/\D/g, '').slice(0, 4);
+    if (code.length !== 4) return;
+    autoJoinedRoomRef.current = true;
+
+    (async () => {
+      const localFound = CueClubStore.getRooms()?.[code];
+      const found = localFound || (await fetchRoomFromCloud(code));
+      if (found) {
+        setRooms((prev) => ({ ...prev, [code]: found }));
+        setActiveCode(code);
+        setTab(found.status === 'live' ? 'play' : 'lobby');
+        showToast(`Joined Room ${code}`, 'success');
+      } else {
+        showToast(`Room ${code} not found`, 'error');
+      }
+    })();
+  }, [showToast]);
 
   // Real-time Firestore listener: active room (only apply if cloud updatedAt is newer)
   useEffect(() => {
@@ -560,7 +645,7 @@ export default function App() {
     setTimeout(() => setScorePulseTeam((prev) => (prev === teamKey ? null : prev)), 280);
   }, []);
 
-  // Helper to commit match + optional leaderboard update atomically
+  // Helper to commit match + per-player leaderboard delta atomically (conflict-free across devices)
   const commitMatchUpdate = useCallback(
     (updater) => {
       if (!activeCode || !rooms[activeCode]) return;
@@ -571,8 +656,20 @@ export default function App() {
       setRooms((prev) => ({ ...prev, [activeCode]: stamped }));
       syncRoomToCloud(activeCode, stamped);
       if (result.nextLeaderboard) {
-        setLeaderboard(result.nextLeaderboard);
-        syncLeaderboardToCloud(result.nextLeaderboard);
+        const nextBoard = result.nextLeaderboard;
+        setLeaderboard(nextBoard);
+        Object.keys(nextBoard).forEach((id) => {
+          const prevEntry = leaderboard[id];
+          const nextEntry = nextBoard[id];
+          if (!prevEntry || JSON.stringify(prevEntry) !== JSON.stringify(nextEntry)) {
+            syncPlayerStatsToCloud(nextEntry);
+          }
+        });
+        Object.keys(leaderboard).forEach((id) => {
+          if (!(id in nextBoard)) {
+            deletePlayerStatsFromCloud(id);
+          }
+        });
       }
     },
     [activeCode, rooms, leaderboard]
@@ -590,7 +687,28 @@ export default function App() {
     return { ...board, [player.id]: emptyLeaderboardEntry(player) };
   }, []);
 
-  // Keep local profiles + leaderboard (and Firestore) synced for a Google user without overwriting existing cloud stats
+  // Ensure a ranked player document exists in Firestore without overwriting existing stats
+  const ensurePlayerInCloud = useCallback(async (player) => {
+    if (!player || player.isGuest) return;
+    const cloudEntry = await fetchPlayerStatsFromCloud(player.id);
+    if (cloudEntry) {
+      const merged = {
+        ...cloudEntry,
+        playerId: player.id,
+        name: player.name,
+      };
+      setLeaderboard((prev) => ({ ...prev, [player.id]: merged }));
+      if (cloudEntry.name !== player.name) {
+        syncPlayerStatsToCloud(merged);
+      }
+    } else {
+      const created = emptyLeaderboardEntry(player);
+      setLeaderboard((prev) => (prev[player.id] ? prev : { ...prev, [player.id]: created }));
+      await syncPlayerStatsToCloud(created);
+    }
+  }, []);
+
+  // Keep local profiles + per-player Firestore leaderboard doc synced for a Google user
   const syncGoogleUserProfile = useCallback(
     async (firebaseUser) => {
       const googleUser = {
@@ -614,31 +732,11 @@ export default function App() {
       });
 
       setLeaderboard((prev) => ensureLeaderboardPlayer(prev, googleUser));
-
-      try {
-        const snap = await getDoc(doc(db, 'meta', 'leaderboard'));
-        const cloudEntries = snap.exists() ? snap.data()?.entries || {} : {};
-        if (cloudEntries[googleUser.id]) {
-          // Preserve existing cloud stats instead of overwriting with zeroes
-          setLeaderboard((prev) => ({
-            ...prev,
-            ...cloudEntries,
-            [googleUser.id]: {
-              ...cloudEntries[googleUser.id],
-              name: googleUser.name,
-            },
-          }));
-        } else {
-          const nextBoard = ensureLeaderboardPlayer(cloudEntries, googleUser);
-          await syncLeaderboardToCloud(nextBoard);
-        }
-      } catch (err) {
-        console.error('Failed to sync Google user to leaderboard:', err);
-      }
+      await ensurePlayerInCloud(googleUser);
 
       return googleUser;
     },
-    [ensureLeaderboardPlayer]
+    [ensureLeaderboardPlayer, ensurePlayerInCloud]
   );
 
   // Firebase Google Auth persistence across page refreshes
@@ -682,6 +780,7 @@ export default function App() {
     if (existing) {
       setCurrentUser(existing);
       setLeaderboard((prev) => ensureLeaderboardPlayer(prev, existing));
+      ensurePlayerInCloud(existing);
       setLoginName('');
       setShowAuthModal(false);
       showToast(`Welcome back, ${existing.name}`, 'success');
@@ -691,6 +790,7 @@ export default function App() {
     const newProfile = { id, name: cleaned, isGuest: false, avatarHue: pickHue(cleaned) };
     setProfiles((prev) => [...prev, newProfile]);
     setLeaderboard((prev) => ensureLeaderboardPlayer(prev, newProfile));
+    ensurePlayerInCloud(newProfile);
     setCurrentUser(newProfile);
     setLoginName('');
     setShowAuthModal(false);
@@ -700,6 +800,7 @@ export default function App() {
   const handleQuickSelectProfile = (profile) => {
     setCurrentUser(profile);
     setLeaderboard((prev) => ensureLeaderboardPlayer(prev, profile));
+    ensurePlayerInCloud(profile);
     setShowAuthModal(false);
     showToast(`Signed in as ${profile.name}`, 'success');
   };
@@ -793,6 +894,29 @@ export default function App() {
       setTimeout(() => setCopiedCode(false), 1800);
     } else {
       showToast(`Room Code: ${codeToCopy}`, 'warning');
+    }
+  };
+
+  const handleShareLink = async (codeToShare) => {
+    const shareUrl = `${window.location.origin}${window.location.pathname}?room=${codeToShare}`;
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: `CueClub Live — Room #${codeToShare}`,
+          text: `Join live scoreboard Room #${codeToShare} on CueClub Live:`,
+          url: shareUrl,
+        });
+        return;
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        // Fall through to clipboard copy
+      }
+    }
+    const ok = await copyToClipboard(shareUrl);
+    if (ok) {
+      showToast(`Share link copied for Room #${codeToShare}`, 'success');
+    } else {
+      showToast(`Join link: ?room=${codeToShare}`, 'info');
     }
   };
 
@@ -1094,6 +1218,7 @@ export default function App() {
         color: ball.bg,
       });
 
+      triggerHaptic(20);
       triggerScorePulse(slot.team);
       showToast(
         `${shooter?.name || slot.label} potted ${ball.label} (+${ball.value}) · Break ${next.currentBreak}`,
@@ -1128,6 +1253,7 @@ export default function App() {
         color: '#f43f5e',
       });
 
+      triggerHaptic([30, 40, 30]);
       triggerScorePulse(opp);
       showToast(`Foul! +${points} awarded to ${next.teams[opp].name}`, 'warning');
       return { nextMatch: next };
@@ -1236,6 +1362,7 @@ export default function App() {
         color: '#eab308',
       });
 
+      triggerHaptic(20);
       triggerScorePulse(slot.team);
       showToast(`8-Ball Rack Win! ${next.teams[slot.team].name} (+5 pts)`, 'success');
       return { nextMatch: next, nextLeaderboard: nextBoard };
@@ -1273,6 +1400,7 @@ export default function App() {
         color: '#f43f5e',
       });
 
+      triggerHaptic([30, 40, 30]);
       triggerScorePulse(opp);
       showToast(`8-Ball Scratch! Rack awarded to ${next.teams[opp].name}`, 'warning');
       return { nextMatch: next };
@@ -1327,6 +1455,7 @@ export default function App() {
         color: ball.color,
       });
 
+      triggerHaptic(20);
       triggerScorePulse(slot.team);
       showToast(`Ball #${ball.num} potted by ${shooter?.name || slot.label} (+1 pt)`, 'success');
       return { nextMatch: next, nextLeaderboard: nextBoard };
@@ -1381,6 +1510,10 @@ export default function App() {
         points: delta > 0 ? `+${delta} X` : 'CLR',
         color: clamped >= 3 ? '#f43f5e' : '#f59e0b',
       });
+
+      if (delta > 0) {
+        triggerHaptic([30, 40, 30]);
+      }
 
       if (clamped >= 3) {
         showToast(`${next.teams[teamKey].name} reached 3 Strikes!`, 'error');
@@ -1454,35 +1587,35 @@ export default function App() {
 
   const rankedRows = useMemo(() => {
     const entries = Object.values(leaderboard || {});
-    return entries
+    const sorted = entries
       .map((entry) => {
         if (rankFilter === 'snooker') {
           return {
             playerId: entry.playerId,
             name: entry.name,
-            points: entry.snooker.points,
-            ballsPotted: entry.snooker.ballsPotted,
-            highestBreak: entry.snooker.highestBreak,
-            strikes: entry.snooker.strikes,
+            points: entry.snooker?.points || 0,
+            ballsPotted: entry.snooker?.ballsPotted || 0,
+            highestBreak: entry.snooker?.highestBreak || 0,
+            strikes: entry.snooker?.strikes || 0,
           };
         }
         if (rankFilter === 'eightball') {
           return {
             playerId: entry.playerId,
             name: entry.name,
-            points: entry.eightball.points,
-            ballsPotted: entry.eightball.ballsPotted,
+            points: entry.eightball?.points || 0,
+            ballsPotted: entry.eightball?.ballsPotted || 0,
             highestBreak: 0,
-            strikes: entry.eightball.strikes,
+            strikes: entry.eightball?.strikes || 0,
           };
         }
         return {
           playerId: entry.playerId,
           name: entry.name,
-          points: entry.snooker.points + entry.eightball.points,
-          ballsPotted: entry.snooker.ballsPotted + entry.eightball.ballsPotted,
-          highestBreak: entry.snooker.highestBreak,
-          strikes: entry.snooker.strikes + entry.eightball.strikes,
+          points: (entry.snooker?.points || 0) + (entry.eightball?.points || 0),
+          ballsPotted: (entry.snooker?.ballsPotted || 0) + (entry.eightball?.ballsPotted || 0),
+          highestBreak: entry.snooker?.highestBreak || 0,
+          strikes: (entry.snooker?.strikes || 0) + (entry.eightball?.strikes || 0),
         };
       })
       .sort(
@@ -1490,20 +1623,39 @@ export default function App() {
           b.points - a.points ||
           b.ballsPotted - a.ballsPotted ||
           b.highestBreak - a.highestBreak ||
+          a.strikes - b.strikes ||
           a.name.localeCompare(b.name)
       );
+
+    let lastRank = 0;
+    return sorted.map((row, idx) => {
+      if (row.points <= 0) {
+        return { ...row, rank: null, displayRank: '—', isTied: false };
+      }
+      const prev = idx > 0 ? sorted[idx - 1] : null;
+      const sameAsPrev =
+        prev &&
+        prev.points === row.points &&
+        prev.ballsPotted === row.ballsPotted &&
+        prev.highestBreak === row.highestBreak &&
+        prev.strikes === row.strikes;
+      const numericRank = sameAsPrev ? lastRank : idx + 1;
+      lastRank = numericRank;
+      return { ...row, rank: numericRank, displayRank: numericRank, isTied: Boolean(sameAsPrev) };
+    });
   }, [leaderboard, rankFilter]);
 
   const currentUserRank = useMemo(() => {
     if (!currentUser || currentUser.isGuest) return null;
-    const idx = rankedRows.findIndex((r) => r.playerId === currentUser.id);
-    if (idx === -1) return null;
-    return { rank: idx + 1, ...rankedRows[idx] };
+    const found = rankedRows.find((r) => r.playerId === currentUser.id);
+    if (!found) return null;
+    return found;
   }, [rankedRows, currentUser]);
 
-  const handleClearLeaderboard = () => {
+  const handleClearLeaderboard = async () => {
     setLeaderboard({});
     setConfirmResetRanks(false);
+    await clearLeaderboardInCloud();
     showToast('Leaderboard rankings cleared', 'info');
   };
 
@@ -1674,9 +1826,11 @@ export default function App() {
                           >
                             {currentUser.isGuest
                               ? 'Guest · Unranked session'
-                              : currentUserRank
+                              : currentUserRank && currentUserRank.rank !== null
                                 ? `Rank #${currentUserRank.rank} · ${currentUserRank.points} pts`
-                                : 'Ranked Club Member'}
+                                : currentUserRank
+                                  ? `— · ${currentUserRank.points} pts`
+                                  : 'Ranked Club Member'}
                           </div>
                         </div>
                       </div>
@@ -2011,6 +2165,15 @@ export default function App() {
                           {copiedCode ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
                           {copiedCode ? 'Copied!' : 'Copy Code'}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => handleShareLink(activeMatch.code)}
+                          className="inline-flex items-center gap-1.5 sm:gap-2 rounded-xl border border-emerald-400/45 bg-emerald-500/15 px-3 py-2 sm:px-3.5 sm:py-2.5 text-xs sm:text-sm font-bold text-emerald-200 hover:bg-emerald-500/25 active:scale-95 transition-all"
+                          title="Share join link"
+                        >
+                          <Share2 className="h-4 w-4" />
+                          <span>Share Link</span>
+                        </button>
                       </div>
                     </div>
 
@@ -2336,7 +2499,12 @@ export default function App() {
                                               : '#eab308',
                                         }}
                                       />
-                                      <span className="truncate">{group === 'solids' ? 'Solids (1–7)' : 'Stripes (9–15)'}</span>
+                                      <span>
+                                        {group === 'solids' ? 'Solids' : 'Stripes'}
+                                        <span className="hidden sm:inline">
+                                          {group === 'solids' ? ' (1–7)' : ' (9–15)'}
+                                        </span>
+                                      </span>
                                     </span>
                                   ) : (
                                     <span className="text-[9px] sm:text-[10px] font-semibold uppercase tracking-wide text-slate-400">
@@ -2792,14 +2960,14 @@ export default function App() {
                     {activeMatch.shotLog.map((item) => (
                       <div
                         key={item.id}
-                        className="flex items-center justify-between gap-3 rounded-lg border border-club-border/70 bg-[#0b1120]/70 px-3 py-2 text-xs"
+                        className="flex items-start justify-between gap-2.5 rounded-lg border border-club-border/70 bg-[#0b1120]/70 px-3 py-2 text-xs"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
                           <span
-                            className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
+                            className="mt-1 h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/20"
                             style={{ backgroundColor: item.color || '#64748b' }}
                           />
-                          <div className="min-w-0 truncate">
+                          <div className="min-w-0 flex-1 leading-snug break-words">
                             {item.playerName && (
                               <span className="font-bold text-white mr-1.5">{item.playerName}</span>
                             )}
@@ -2842,8 +3010,14 @@ export default function App() {
                   <p className="text-[11px] font-bold uppercase tracking-[0.2em] text-gold">
                     Public Individual Rankings
                   </p>
-                  <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-white">
-                    Club Leaderboard
+                  <h1 className="font-display text-3xl sm:text-4xl font-extrabold text-white flex items-center gap-2.5 flex-wrap">
+                    <span>Club Leaderboard</span>
+                    {cloudSyncLive && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" aria-hidden="true" />
+                        Live
+                      </span>
+                    )}
                   </h1>
                   <p className="mt-1 text-xs text-emerald-100/80">
                     Every legal pot updates your ranking live. Guest players remain unranked.
@@ -2874,42 +3048,45 @@ export default function App() {
               </div>
             </section>
 
-            {/* Top 3 Podium Cards */}
-            {rankedRows.length > 0 && (
+            {/* Top 3 Podium Cards (only crown players with > 0 pts) */}
+            {rankedRows.some((r) => r.points > 0) && (
               <section className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {rankedRows.slice(0, 3).map((row, idx) => {
-                  const isFirst = idx === 0;
-                  const medalColor =
-                    idx === 0
-                      ? 'border-gold/70 bg-gradient-to-b from-amber-500/20 to-club-surface shadow-gold'
-                      : idx === 1
-                        ? 'border-slate-400/50 bg-club-surface'
-                        : 'border-amber-700/50 bg-club-surface';
-                  return (
-                    <div key={row.playerId} className={`rounded-2xl border p-4 ${medalColor} flex items-center gap-3`}>
-                      <div
-                        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-display text-2xl font-extrabold ${
-                          isFirst
-                            ? 'bg-gold text-slate-950'
-                            : idx === 1
-                              ? 'bg-slate-300 text-slate-950'
-                              : 'bg-amber-700 text-white'
-                        }`}
-                      >
-                        {isFirst ? <Crown className="h-6 w-6" /> : `#${idx + 1}`}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-bold text-white">{row.name}</div>
-                        <div className="font-mono text-xs text-slate-300">
-                          <span className={isFirst ? 'text-gold font-bold' : 'text-emerald-300 font-bold'}>
-                            {row.points} pts
-                          </span>{' '}
-                          · {row.ballsPotted} potted
+                {rankedRows
+                  .filter((r) => r.points > 0)
+                  .slice(0, 3)
+                  .map((row) => {
+                    const isFirst = row.rank === 1;
+                    const medalColor =
+                      row.rank === 1
+                        ? 'border-gold/70 bg-gradient-to-b from-amber-500/20 to-club-surface shadow-gold'
+                        : row.rank === 2
+                          ? 'border-slate-400/50 bg-club-surface'
+                          : 'border-amber-700/50 bg-club-surface';
+                    return (
+                      <div key={row.playerId} className={`rounded-2xl border p-4 ${medalColor} flex items-center gap-3`}>
+                        <div
+                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl font-display text-2xl font-extrabold ${
+                            isFirst
+                              ? 'bg-gold text-slate-950'
+                              : row.rank === 2
+                                ? 'bg-slate-300 text-slate-950'
+                                : 'bg-amber-700 text-white'
+                          }`}
+                        >
+                          {isFirst ? <Crown className="h-6 w-6" /> : `#${row.rank}`}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-bold text-white">{row.name}</div>
+                          <div className="font-mono text-xs text-slate-300">
+                            <span className={isFirst ? 'text-gold font-bold' : 'text-emerald-300 font-bold'}>
+                              {row.points} pts
+                            </span>{' '}
+                            · {row.ballsPotted} potted
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
               </section>
             )}
 
@@ -2935,30 +3112,31 @@ export default function App() {
                 <>
               {/* Mobile Cards (< 640px) */}
               <div className="sm:hidden divide-y divide-club-border/60">
-                {rankedRows.map((row, idx) => {
-                  const rank = idx + 1;
+                {rankedRows.map((row) => {
                   const isMe = currentUser && !currentUser.isGuest && currentUser.id === row.playerId;
                   return (
                     <div
                       key={row.playerId}
                       className={`p-3.5 space-y-2.5 ${
-                        isMe ? 'bg-emerald-500/10' : rank === 1 ? 'bg-gold/[0.06]' : ''
+                        isMe ? 'bg-emerald-500/10' : row.rank === 1 ? 'bg-gold/[0.06]' : ''
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2.5">
                         <div className="flex items-center gap-2.5 min-w-0">
                           <span
                             className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-xs font-extrabold ${
-                              rank === 1
+                              row.rank === 1
                                 ? 'bg-gold text-slate-950'
-                                : rank === 2
+                                : row.rank === 2
                                   ? 'bg-slate-300/90 text-slate-950'
-                                  : rank === 3
+                                  : row.rank === 3
                                     ? 'bg-amber-700/90 text-white'
-                                    : 'bg-club-elevated text-slate-300'
+                                    : row.rank === null
+                                      ? 'bg-slate-800/80 text-slate-500'
+                                      : 'bg-club-elevated text-slate-300'
                             }`}
                           >
-                            {rank}
+                            {row.displayRank}
                           </span>
                           <Avatar name={row.name} hue={pickHue(row.name)} size="sm" />
                           <div className="min-w-0">
@@ -2975,7 +3153,7 @@ export default function App() {
                         <div className="text-right shrink-0">
                           <div
                             className={`font-mono text-lg font-extrabold leading-none tabular-nums ${
-                              rank === 1 ? 'text-gold' : 'text-white'
+                              row.rank === 1 ? 'text-gold' : 'text-white'
                             }`}
                           >
                             {row.points}
@@ -3026,8 +3204,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-club-border/60">
-                    {rankedRows.map((row, idx) => {
-                      const rank = idx + 1;
+                    {rankedRows.map((row) => {
                       const isMe = currentUser && !currentUser.isGuest && currentUser.id === row.playerId;
                       return (
                         <tr
@@ -3035,7 +3212,7 @@ export default function App() {
                           className={`transition-colors ${
                             isMe
                               ? 'bg-emerald-500/10'
-                              : rank === 1
+                              : row.rank === 1
                                 ? 'bg-gold/[0.06]'
                                 : 'hover:bg-club-card/70'
                           }`}
@@ -3043,16 +3220,18 @@ export default function App() {
                           <td className="py-3.5 pl-4 pr-2">
                             <span
                               className={`inline-flex h-7 w-7 items-center justify-center rounded-lg font-mono text-xs font-extrabold ${
-                                rank === 1
+                                row.rank === 1
                                   ? 'bg-gold text-slate-950'
-                                  : rank === 2
+                                  : row.rank === 2
                                     ? 'bg-slate-300/90 text-slate-950'
-                                    : rank === 3
+                                    : row.rank === 3
                                       ? 'bg-amber-700/90 text-white'
-                                      : 'bg-club-elevated text-slate-300'
+                                      : row.rank === null
+                                        ? 'bg-slate-800/80 text-slate-500'
+                                        : 'bg-club-elevated text-slate-300'
                               }`}
                             >
-                              {rank}
+                              {row.displayRank}
                             </span>
                           </td>
                           <td className="py-3.5 px-3">
@@ -3070,7 +3249,7 @@ export default function App() {
                               </div>
                             </div>
                           </td>
-                          <td className={`py-3.5 px-3 text-right font-mono text-base font-extrabold tabular-nums ${rank === 1 ? 'text-gold' : 'text-white'}`}>
+                          <td className={`py-3.5 px-3 text-right font-mono text-base font-extrabold tabular-nums ${row.rank === 1 ? 'text-gold' : 'text-white'}`}>
                             {row.points}
                           </td>
                           <td className="py-3.5 px-3 text-right font-mono text-sm text-slate-300 tabular-nums">
@@ -3179,7 +3358,7 @@ export default function App() {
               <div>
                 <h2 className="font-display text-2xl font-bold text-white">Player Sign-In</h2>
                 <p className="text-xs text-slate-400">
-                  Club profiles save to localStorage and rank on the leaderboard.
+                  Profiles &amp; rankings sync live with Firebase Firestore.
                 </p>
               </div>
               <button
